@@ -91,10 +91,14 @@ static uint32_t pixel(int x, int y) {
     return psp_read32(FB + (uint32_t)(y * 480 + x) * 4);
 }
 
+/* Opaque black: draws keep the framebuffer's alpha (the stencil), so every
+ * pixel a test expects drawn reads back with alpha FF. */
+#define EMPTY 0xFF000000u
+
 static void clear_fb(void) {
     for (int y = 0; y < 272; y++)
         for (int x = 0; x < 480; x++)
-            psp_write32(FB + (uint32_t)(y * 480 + x) * 4, 0);
+            psp_write32(FB + (uint32_t)(y * 480 + x) * 4, EMPTY);
 }
 
 /* A sprite is the PSP's 2D quad: two vertices, opposite corners. */
@@ -110,10 +114,10 @@ static void test_sprite(void) {
     CHECK(psp_ge_pixels() == 100 * 100, "sprite pixel count: %llu (want 10000)",
           (unsigned long long)psp_ge_pixels());
     CHECK(pixel(150, 100) == 0xFF0000FFu, "sprite interior: 0x%08X", pixel(150, 100));
-    CHECK(pixel(99, 100) == 0, "left of sprite should be untouched: 0x%08X", pixel(99, 100));
-    CHECK(pixel(150, 49) == 0, "above sprite should be untouched: 0x%08X", pixel(150, 49));
+    CHECK(pixel(99, 100) == EMPTY, "left of sprite should be untouched: 0x%08X", pixel(99, 100));
+    CHECK(pixel(150, 49) == EMPTY, "above sprite should be untouched: 0x%08X", pixel(150, 49));
     /* Half-open on the far edge, so adjacent sprites tile without overlapping. */
-    CHECK(pixel(200, 100) == 0, "far edge is exclusive: 0x%08X", pixel(200, 100));
+    CHECK(pixel(200, 100) == EMPTY, "far edge is exclusive: 0x%08X", pixel(200, 100));
 }
 
 static void test_triangle(void) {
@@ -130,7 +134,7 @@ static void test_triangle(void) {
           (unsigned long long)psp_ge_pixels());
     CHECK(pixel(20, 20) == 0xFF00FF00u, "inside triangle: 0x%08X", pixel(20, 20));
     /* The hypotenuse runs from (110,10) to (10,110); (100,100) is well past it. */
-    CHECK(pixel(100, 100) == 0, "outside hypotenuse: 0x%08X", pixel(100, 100));
+    CHECK(pixel(100, 100) == EMPTY, "outside hypotenuse: 0x%08X", pixel(100, 100));
 }
 
 /* Winding must not matter while back-face culling is unimplemented, or half of
@@ -162,7 +166,7 @@ static void test_clipping(void) {
     CHECK(psp_ge_pixels() == 50 * 50, "clipped sprite: %llu (want 2500)",
           (unsigned long long)psp_ge_pixels());
     CHECK(pixel(0, 0) == 0xFFFF0000u, "clipped sprite covers origin");
-    CHECK(pixel(479, 271) == 0, "far corner untouched: 0x%08X", pixel(479, 271));
+    CHECK(pixel(479, 271) == EMPTY, "far corner untouched: 0x%08X", pixel(479, 271));
 }
 
 /* Transformed geometry goes through world, view and projection, then the
@@ -223,9 +227,9 @@ static void test_transformed_quad(void) {
     CHECK(pixel(185, 75) == 0xFF000040u, "top-left quarter shows texel (0,0): 0x%08X", pixel(185, 75));
     CHECK(pixel(415, 75) == 0xFF000080u, "top-right quarter shows texel (1,0): 0x%08X", pixel(415, 75));
     CHECK(pixel(185, 200) == 0xFF0000C0u, "bottom-left quarter shows texel (0,1): 0x%08X", pixel(185, 200));
-    CHECK(pixel(175, 136) == 0, "world translation moved the left edge past x=175: 0x%08X", pixel(175, 136));
-    CHECK(pixel(425, 136) == 0, "right edge stops before x=425: 0x%08X", pixel(425, 136));
-    CHECK(pixel(300, 64) == 0, "top edge is at y=68: 0x%08X", pixel(300, 64));
+    CHECK(pixel(175, 136) == EMPTY, "world translation moved the left edge past x=175: 0x%08X", pixel(175, 136));
+    CHECK(pixel(425, 136) == EMPTY, "right edge stops before x=425: 0x%08X", pixel(425, 136));
+    CHECK(pixel(300, 64) == EMPTY, "top edge is at y=68: 0x%08X", pixel(300, 64));
 }
 
 static void test_triangle_strip(void) {
@@ -242,6 +246,32 @@ static void test_triangle_strip(void) {
     /* Two triangles sharing an edge tile the square without a seam. */
     CHECK(pixel(20, 20) == 0xFFFFFFFFu, "strip tri 0: 0x%08X", pixel(20, 20));
     CHECK(pixel(100, 100) == 0xFFFFFFFFu, "strip tri 1: 0x%08X", pixel(100, 100));
+
+    /* Blended, a pixel drawn twice shows: the diagonal and the far edges must
+     * each be drawn once, or a fading screen of tiles shows its seams. */
+    psp_ge_reset();
+    clear_fb();
+    begin_list();
+    cmd(0x21, 1);                                  /* ABE */
+    cmd(0xDF, (0u << 8) | (3u << 4) | 2u);         /* SRC_ALPHA, 1 - SRC_ALPHA, ADD */
+    vertex(0, 10, 10, 0x80FFFFFFu);
+    vertex(1, 110, 10, 0x80FFFFFFu);
+    vertex(2, 10, 110, 0x80FFFFFFu);
+    vertex(3, 110, 110, 0x80FFFFFFu);
+    cmd(0x04, (4u << 16) | 4);
+    vertex(4, 110, 10, 0x80FFFFFFu);               /* a second quad sharing x = 110 */
+    vertex(5, 210, 10, 0x80FFFFFFu);
+    vertex(6, 110, 110, 0x80FFFFFFu);
+    vertex(7, 210, 110, 0x80FFFFFFu);
+    cmd(0x04, (4u << 16) | 4);
+    end_list();
+    const uint32_t once = pixel(20, 20);
+    int twice = 0;
+    for (int y = 10; y < 110; y++)
+        for (int x = 10; x < 210; x++) twice += pixel(x, y) != once;
+    CHECK(once != EMPTY && twice == 0, "blended strips draw each pixel once: %d differ from 0x%08X",
+          twice, once);
+    CHECK(pixel(210, 50) == EMPTY && pixel(50, 110) == EMPTY, "far edges are exclusive");
 }
 
 /* The backend interface itself. The software path is the reference every other
@@ -433,7 +463,7 @@ static void test_alpha_test_and_blend(void) {
     cmd(0x04, (6u << 16) | 2);
     end_list();
     CHECK(pixel(0, 0) == 0xFFFF0000u, "alpha test drops alpha-0 texel: 0x%08X", pixel(0, 0));
-    CHECK(pixel(1, 0) == 0x800000FFu, "alpha test keeps alpha-128 texel: 0x%08X", pixel(1, 0));
+    CHECK(pixel(1, 0) == 0xFF0000FFu, "alpha test keeps alpha-128 texel, not its alpha: 0x%08X", pixel(1, 0));
 
     /* SRC_ALPHA, ONE_MINUS_SRC_ALPHA, ADD: half red over blue. */
     psp_ge_reset();
@@ -470,7 +500,7 @@ static void test_clear_mode_and_scissor(void) {
     end_list();
     CHECK(pixel(0, 0) == 0xFF123456u, "clear mode writes the vertex colour: 0x%08X", pixel(0, 0));
     CHECK(pixel(2, 2) == 0xFF00FF00u, "inside the scissor is textured: 0x%08X", pixel(2, 2));
-    CHECK(pixel(5, 5) == 0, "outside the scissor is untouched: 0x%08X", pixel(5, 5));
+    CHECK(pixel(5, 5) == EMPTY, "outside the scissor is untouched: 0x%08X", pixel(5, 5));
     CHECK(pixel(1, 1) == 0xFF123456u, "scissor kept the clear at (1,1): 0x%08X", pixel(1, 1));
 
     /* A depth-only clear (bit 10) leaves the colour buffer alone. */
@@ -511,7 +541,7 @@ static void test_framebuffer_is_vram_relative(void) {
     end_list();
 
     uint32_t got = psp_read32(PSP_VRAM_BASE + ram_probe);
-    CHECK(got == 0xFF00FF00u, "relative FBP draws into VRAM at 0x%08X: 0x%08X",
+    CHECK((got & 0xFFFFFFu) == 0x00FF00u, "relative FBP draws into VRAM at 0x%08X: 0x%08X",
           PSP_VRAM_BASE + ram_probe, got);
     if (ram_ok)
         CHECK(psp_read32(ram_probe) == 0x12345678u,

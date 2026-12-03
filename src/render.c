@@ -273,8 +273,7 @@ static uint32_t blend(const psp_draw_state *st, uint32_t s, uint32_t d) {
         default: out[ch] = sc > dc ? sc - dc : dc - sc; break;
         }
     }
-    /* ponytail: the framebuffer's alpha byte is stencil on hardware; the
-     * source alpha is written instead until stencil exists. */
+    /* The alpha byte is the stencil's: fragment() puts the destination's back. */
     return rgba(out[0], out[1], out[2], (int)A(s));
 }
 
@@ -343,7 +342,14 @@ static void fragment(const psp_draw_state *st, int x, int y, uint32_t c, float u
             if (!depth_pass(st->zfunc, z, psp_read16(zat))) return;
             if (st->zwrite) psp_write16(zat, (uint16_t)z);
         }
-        if (st->blend) c = blend(st, c, fb_read(at));
+        const uint32_t d = fb_read(at);
+        if (st->blend) c = blend(st, c, d);
+        /* The framebuffer's alpha byte is the stencil buffer on hardware, and
+         * with the stencil test off a draw leaves it alone: only clears write
+         * it. Persona blends sprites with 1 - destination alpha and relies on
+         * it staying as cleared; written, every sprite got a black box.
+         * ponytail: no stencil test, so this is always the stencil-off case. */
+        c = (c & 0x00FFFFFFu) | (d & 0xFF000000u);
     }
 
     if (bytes == 4) psp_write32(at, c);
@@ -353,6 +359,11 @@ static void fragment(const psp_draw_state *st, int x, int y, uint32_t c, float u
 
 static int edge(const psp_vertex *p, const psp_vertex *q, int x, int y) {
     return (q->x - p->x) * (y - p->y) - (q->y - p->y) * (x - p->x);
+}
+
+/* Twice edge() at the centre of pixel (x, y). */
+static int edge2(const psp_vertex *p, const psp_vertex *q, int x, int y) {
+    return (q->x - p->x) * (2 * (y - p->y) + 1) - (q->y - p->y) * (2 * (x - p->x) + 1);
 }
 
 /* Barycentric fill with integer edge functions, so a shared edge belongs to
@@ -373,26 +384,29 @@ static void sw_tri(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c
     if (maxx > 479) maxx = 479;
     if (maxy > 271) maxy = 271;
 
-    const int area = edge(a, b, c->x, c->y);
+    int area = edge(a, b, c->x, c->y);
     if (area == 0) return;
-    const float inv = 1.0f / (float)area;
-    /* Coverage is decided on the integer grid; attributes are sampled at the
-     * pixel centre, half a pixel on, as the GE does. Sampled at the corner, a
-     * row lands exactly on a texel edge, float error floors it to the texel
-     * before, and WTF's LED panels -- dots on every other texel row -- lost
+    if (area < 0) { const psp_vertex *t = b; b = c; c = t; area = -area; }   /* one winding */
+    const float inv = 1.0f / (float)(2 * area);
+    /* Coverage and attributes are both taken at the pixel centre, as the GE
+     * does: edge functions in doubled coordinates keep it integer. A centre
+     * exactly on an edge goes to the triangle for which it is a top or left
+     * edge, so quads and screen tiles that share an edge draw it once -- drawn
+     * twice, a blended fade showed a line along every seam. Sampled at the
+     * corner instead, WTF's LED panels (dots on every other texel row) lost
      * whole rows of dots. */
-    const float h0 = 0.5f * (float)((b->x - a->x) - (b->y - a->y));
-    const float h1 = 0.5f * (float)((c->x - b->x) - (c->y - b->y));
-    const float h2 = 0.5f * (float)((a->x - c->x) - (a->y - c->y));
+    const int t0 = (b->y == a->y && b->x > a->x) || b->y < a->y;
+    const int t1 = (c->y == b->y && c->x > b->x) || c->y < b->y;
+    const int t2 = (a->y == c->y && a->x > c->x) || a->y < c->y;
 
     for (int y = miny; y <= maxy; y++) {
         for (int x = minx; x <= maxx; x++) {
-            int w0 = edge(a, b, x, y);   /* weight of c */
-            int w1 = edge(b, c, x, y);   /* weight of a */
-            int w2 = edge(c, a, x, y);   /* weight of b */
-            if (!((w0 >= 0 && w1 >= 0 && w2 >= 0) || (w0 <= 0 && w1 <= 0 && w2 <= 0)))
+            int w0 = edge2(a, b, x, y);   /* weight of c */
+            int w1 = edge2(b, c, x, y);   /* weight of a */
+            int w2 = edge2(c, a, x, y);   /* weight of b */
+            if (w0 < 0 || w1 < 0 || w2 < 0 || (!w0 && !t0) || (!w1 && !t1) || (!w2 && !t2))
                 continue;
-            float la = ((float)w1 + h1) * inv, lb = ((float)w2 + h2) * inv, lc = ((float)w0 + h0) * inv;
+            float la = (float)w1 * inv, lb = (float)w2 * inv, lc = (float)w0 * inv;
             uint32_t col = c->rgba;
             if (st->gouraud) {
                 col = rgba((int)(R(a->rgba) * la + R(b->rgba) * lb + R(c->rgba) * lc + 0.5f),
