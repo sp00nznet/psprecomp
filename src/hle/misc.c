@@ -82,6 +82,36 @@ static void hle_Stderr(void) { psp_ret(2); }
 /* Power management around suspend. Nothing suspends here. */
 static void hle_ok(void) { psp_ret(SCE_KERNEL_ERROR_OK); }
 
+/* ---- sceImpose -------------------------------------------------------------
+ *
+ * sceImposeSetLanguageMode records the language the player has just chosen, and
+ * sceImposeGetLanguageMode reads that choice back. A title that selects a
+ * language and then asks the firmware what it selected must be told the value
+ * it wrote: leaving the call unimplemented makes the choice unstored, and a
+ * menu that re-reads its own setting has no way to know the selection took
+ * effect.
+ *
+ * Both values are process-wide because sceImpose is a session setting, not a
+ * per-handle resource. The language defaults to 1 (English), which is what the
+ * PSP reports before anything sets it.
+ */
+static uint32_t g_impose_language      = 1u;
+static uint32_t g_impose_button_config;
+
+static void hle_ImposeSetLanguageMode(void) {
+    g_impose_language      = psp_arg(0);
+    g_impose_button_config = psp_arg(1);
+    psp_ret(SCE_KERNEL_ERROR_OK);
+}
+
+static void hle_ImposeGetLanguageMode(void) {
+    uint32_t lp = psp_arg(0);
+    uint32_t bp = psp_arg(1);
+    if (lp) psp_write32(lp, g_impose_language);
+    if (bp) psp_write32(bp, g_impose_button_config);
+    psp_ret(SCE_KERNEL_ERROR_OK);
+}
+
 /* ---- LoadExecForUser ----------------------------------------------------- */
 
 static int g_exit_requested;
@@ -383,4 +413,9 @@ void psp_misc_register(void) {
     psp_hle_register(0xCB2E439E, "sceAudio", "sceAudioSetChannelDataLen",    hle_SetChannelDataLen);
     psp_hle_register(0x95FD0C2D, "sceAudio", "sceAudioChangeChannelConfig",  hle_ok);
     psp_hle_register(0xB7E1D8E7, "sceAudio", "sceAudioChangeChannelVolume",  hle_ok);
+
+    /* Both NIDs are the first four bytes of SHA-1(name); the suite re-derives
+     * them from the declared names, so a typo cannot survive the tests. */
+    psp_hle_register(0x36AA6E91, "sceImpose", "sceImposeSetLanguageMode", hle_ImposeSetLanguageMode);
+    psp_hle_register(0x24FD7BCF, "sceImpose", "sceImposeGetLanguageMode", hle_ImposeGetLanguageMode);
 }

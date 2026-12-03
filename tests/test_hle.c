@@ -886,6 +886,45 @@ static void test_callbacks(void) {
           (unsigned long long)psp_power_registered());
 }
 
+/* sceImpose carries the language the player has selected. A title that sets it
+ * and then reads it back must see its own value, and before anything sets it the
+ * reported language has to be a real one -- 0 is not a language, so a getter
+ * that answers zero describes a state the hardware never reports. */
+static void test_impose_language_mode(void) {
+    const uint32_t LANG = 0x08804400u;
+    const uint32_t BTN  = 0x08804410u;
+
+    /* Nothing has been set: English (1), and a zero button config. */
+    psp_write32(LANG, 0xDEADBEEFu);
+    psp_write32(BTN,  0xDEADBEEFu);
+    CHECK(call(0x24FD7BCF, LANG, BTN, 0, 0) == 0, "GetLanguageMode returns 0");
+    CHECK(psp_read32(LANG) == 1u, "language defaults to English, got %u",
+          (unsigned)psp_read32(LANG));
+    CHECK(psp_read32(BTN) == 0u, "button config defaults to 0, got %u",
+          (unsigned)psp_read32(BTN));
+
+    /* Set, then read back: the value written is the value reported. */
+    CHECK(call(0x36AA6E91, 5, 3, 0, 0) == 0, "SetLanguageMode returns 0");
+    psp_write32(LANG, 0);
+    psp_write32(BTN,  0);
+    CHECK(call(0x24FD7BCF, LANG, BTN, 0, 0) == 0, "GetLanguageMode returns 0 after a set");
+    CHECK(psp_read32(LANG) == 5u, "language round-trips, got %u",
+          (unsigned)psp_read32(LANG));
+    CHECK(psp_read32(BTN) == 3u, "button config round-trips, got %u",
+          (unsigned)psp_read32(BTN));
+
+    /* A null out-pointer is legal and must not be written through. */
+    CHECK(call(0x24FD7BCF, 0, 0, 0, 0) == 0, "GetLanguageMode tolerates null out-pointers");
+
+    /* A later selection is what a later read reports, including when only the
+     * language out-pointer is supplied. */
+    CHECK(call(0x36AA6E91, 2, 1, 0, 0) == 0, "SetLanguageMode again");
+    psp_write32(LANG, 0);
+    CHECK(call(0x24FD7BCF, LANG, 0, 0, 0) == 0, "GetLanguageMode with one out-pointer");
+    CHECK(psp_read32(LANG) == 2u, "the later selection is the one reported, got %u",
+          (unsigned)psp_read32(LANG));
+}
+
 int main(void) {
     CHECK(psp_mem_init() == 0, "memory init");
     psp_cpu_reset();
@@ -909,6 +948,7 @@ int main(void) {
     test_unimplemented_logging();
     test_sub_interrupts();
     test_callbacks();
+    test_impose_language_mode();
 
     psp_mem_free();
 
