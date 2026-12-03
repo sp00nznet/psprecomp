@@ -28,6 +28,10 @@ static void worker(void) {
     uint32_t token = psp_cpu.r[PSP_REG_A0];
     REQUIRE(psp_cpu.r[PSP_REG_A1] == 0x12345678u);
     REQUIRE((psp_cpu.r[PSP_REG_SP] & 15) == 0);
+    /* $k0: the kernel's per-thread area at the top of the stack, $sp below it. */
+    const uint32_t k0 = psp_cpu.r[PSP_REG_K0];
+    REQUIRE(k0 && k0 == psp_cpu.r[PSP_REG_SP]);
+    REQUIRE((psp_read32(k0 + 0xC0) & 0xFFFF0000u) == 0x00040000u && psp_read32(k0 + 0xFC) == 0xFFFFFFFFu);
     /* A thread starts with its creator's $gp: a module's globals are
      * $gp-relative, and with 0 Pendemonium read its own code as data. */
     REQUIRE(psp_cpu.r[PSP_REG_GP] == 0x08A0C870u);

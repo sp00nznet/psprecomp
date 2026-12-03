@@ -892,6 +892,21 @@ static uint32_t wait_loop(int (*ready)(void *), void *ctx, uint64_t timeout_us,
     }
 }
 
+/* The kernel's per-thread area: the top 0x100 bytes of the stack, $k0 pointing
+ * at it and $sp starting below it (PPSSPP's __KernelResetThread). Game libc
+ * keeps its per-thread reent pointer at $k0 + 4; with $k0 = 0 every thread
+ * wrote it to address 4. */
+static void thread_k0_area(const psp_thread *t) {
+    uint32_t k0 = (t->stack_base + t->stack_size - 0x100) & ~15u;
+    for (uint32_t i = 0; i < 0x100; i += 4) psp_write32(k0 + i, 0);
+    psp_write32(k0 + 0xC0, t->uid);
+    psp_write32(k0 + 0xC8, t->stack_base);
+    psp_write32(k0 + 0xF8, 0xFFFFFFFFu);
+    psp_write32(k0 + 0xFC, 0xFFFFFFFFu);
+    psp_cpu.r[PSP_REG_K0] = k0;
+    psp_cpu.r[PSP_REG_SP] = k0;
+}
+
 #if PSPRECOMP_REAL_THREADS
 static void *guest_thread_main(void *arg) {
     psp_thread *t = (psp_thread *)arg;
@@ -908,9 +923,7 @@ static void *guest_thread_main(void *arg) {
     psp_cpu.r[PSP_REG_GP] = t->gp;          /* as the kernel does: globals are $gp-relative */
     psp_cpu.r[PSP_REG_A0] = t->arglen;
     psp_cpu.r[PSP_REG_A1] = t->argp;
-    /* Stack pointer starts at the top of the allocation, 16-byte aligned, with
-     * a little headroom so a callee storing below $sp cannot run off the end. */
-    psp_cpu.r[PSP_REG_SP] = (t->stack_base + t->stack_size - 64) & ~15u;
+    thread_k0_area(t);                      /* $k0 and $sp */
     psp_cpu.r[PSP_REG_RA] = 0;
 
     t->state = TH_RUNNING;
@@ -1040,7 +1053,7 @@ static void hle_StartThread(void) {
     g_current = g_tls_me = t;
     psp_cpu.r[PSP_REG_A0] = psp_arg(1);
     psp_cpu.r[PSP_REG_A1] = psp_arg(2);
-    psp_cpu.r[PSP_REG_SP] = (t->stack_base + t->stack_size - 64) & ~15u;
+    thread_k0_area(t);
     psp_cpu.r[PSP_REG_RA] = 0;
     t->state = TH_RUNNING;
     t->exited = t->terminated = t->delete_after = 0;
