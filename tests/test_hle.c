@@ -562,6 +562,19 @@ static void test_ge_display_list(void) {
     call(psp_nid("sceGeListUpdateStallAddr"), qid, 0, 0, 0);
     CHECK(psp_ge_command_count() - before == 6, "RET after a stall returns to the caller: %llu commands",
           (unsigned long long)(psp_ge_command_count() - before));
+
+    /* OFFSET_ADDR is added to a JUMP target; it does not replace BASE. */
+    psp_write32(LIST + 0x040, (0x10u << 24) | 0x080000);  /* BASE */
+    psp_write32(LIST + 0x044, (0x13u << 24) | 1);         /* OFFSET_ADDR: +0x100 */
+    psp_write32(LIST + 0x048, (0x08u << 24) | 0x820060);  /* JUMP LIST + 0x60, + offset */
+    psp_write32(LIST + 0x060, 0);                         /* NOP: reached only without the offset */
+    psp_write32(LIST + 0x064, 0);
+    psp_write32(LIST + 0x068, 0x0Fu << 24);               /* FINISH */
+    psp_write32(LIST + 0x160, 0x0Fu << 24);               /* FINISH */
+    before = psp_ge_command_count();
+    call(psp_nid("sceGeListEnQueue"), LIST + 0x40, 0, 0, 0);
+    CHECK(psp_ge_command_count() - before == 4, "JUMP adds OFFSET_ADDR: %llu commands",
+          (unsigned long long)(psp_ge_command_count() - before));
 }
 
 /* A list that jumps to itself must terminate rather than hang the host -- this

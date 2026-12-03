@@ -127,8 +127,8 @@ typedef struct {
     uint32_t list;      /* current read pointer */
     uint32_t stall;     /* stop before this address; 0 means "no stall" */
     uint32_t base;      /* GE_BASE: high bits for addresses */
-    uint32_t origin;
-    uint32_t stack[GE_STACK];   /* CALL return addresses: kept across a stall, as PPSSPP's per-list stack */
+    uint32_t offset;    /* GE_OFFSET_ADDR / GE_ORIGIN_ADDR: added to every address, as PPSSPP's offsetAddr */
+    struct { uint32_t ret, offset; } stack[GE_STACK];   /* CALL: kept across a stall, as PPSSPP's per-list stack */
     int      sp;
     int      used;
     int      done;
@@ -136,6 +136,11 @@ typedef struct {
 
 static ge_queue g_queue[MAX_QUEUES];
 static uint32_t g_next_id;
+
+/* A list-relative address, as PPSSPP's getRelativeAddress. */
+static uint32_t ge_addr(const ge_queue *q, uint32_t arg) {
+    return (q->offset + (q->base | arg)) & 0x0FFFFFFFu;
+}
 
 static uint64_t g_unsupported;     /* vertices in a format we do not read */
 
@@ -630,14 +635,21 @@ static void run_list(ge_queue *q) {
             break;
 
         case GE_JUMP:
-            q->list = (q->base | (arg & 0xFFFFFC));
+            q->list = ge_addr(q, arg & 0xFFFFFC);
             break;
         case GE_CALL:
-            if (q->sp < GE_STACK) q->stack[q->sp++] = q->list;
-            q->list = (q->base | (arg & 0xFFFFFC));
+            if (q->sp < GE_STACK) {
+                q->stack[q->sp].ret = q->list;
+                q->stack[q->sp++].offset = q->offset;
+            }
+            q->list = ge_addr(q, arg & 0xFFFFFC);
             break;
         case GE_RET:
-            if (q->sp > 0) q->list = q->stack[--q->sp];
+            if (q->sp > 0) {
+                q->sp--;
+                q->list = q->stack[q->sp].ret;
+                q->offset = q->stack[q->sp].offset;
+            }
             break;
         case GE_BJUMP:
             /* Conditional on the bounding-box test, which needs geometry we do
@@ -662,8 +674,8 @@ static void run_list(ge_queue *q) {
             break;
 
         case GE_BASE:        q->base = (arg & 0xFF0000) << 8; break;
-        case GE_ORIGIN_ADDR: q->origin = q->list - 4; break;
-        case GE_OFFSET_ADDR: q->base = arg << 8; break;
+        case GE_ORIGIN_ADDR: q->offset = q->list - 4; break;   /* this command's own address */
+        case GE_OFFSET_ADDR: q->offset = arg << 8; break;
 
         case GE_VTYPE: g_ge.vtype = arg; break;
         case GE_FBP:
@@ -791,8 +803,8 @@ static void run_list(ge_queue *q) {
         case GE_SFIX:  g_ds.blend_sfix = arg; break;
         case GE_DFIX:  g_ds.blend_dfix = arg; break;
 
-        case GE_VADDR: g_ge.vaddr = (q->base | (arg & 0xFFFFFF)); break;
-        case GE_IADDR: g_ge.iaddr = (q->base | (arg & 0xFFFFFF)); break;
+        case GE_VADDR: g_ge.vaddr = ge_addr(q, arg & 0xFFFFFF); break;
+        case GE_IADDR: g_ge.iaddr = ge_addr(q, arg & 0xFFFFFF); break;
 
         default:
             if (light_cmd(cmd, arg)) break;
