@@ -269,6 +269,8 @@ static uint64_t g_parks;
 static uint64_t g_wait_gaveup;      /* unbounded waits that ran out of ticks */
 static uint64_t g_vtime_us;         /* see the clock note above */
 static uint64_t g_epoch_us;         /* wall clock at reset, so time never stops */
+static int      g_fixed_clock;      /* psp_clock_set_fixed: a constant epoch instead */
+#define FIXED_EPOCH_US (1199145600ull * 1000000ull)   /* 2008-01-01 00:00 UTC */
 
 static uint64_t host_now_us(void) {
 #if PSPRECOMP_REAL_THREADS
@@ -551,7 +553,7 @@ void psp_threadman_reset(void) {
     g_handovers = 0;
     g_handovers_expired = 0;
     g_vtime_us = 0;
-    g_epoch_us = host_now_us();
+    g_epoch_us = g_fixed_clock ? FIXED_EPOCH_US : host_now_us();
 
 #if PSPRECOMP_REAL_THREADS
     /* The caller is running the module entry: it holds the CPU from here. */
@@ -611,6 +613,13 @@ void psp_threadman_frame_wait(void) {
 uint64_t psp_threadman_switches(void) { return g_switches; }
 uint64_t psp_threadman_parks(void)    { return g_parks; }
 uint64_t psp_threadman_vtime_us(void) { return g_vtime_us; }
+
+void psp_clock_set_fixed(int on) {
+    g_fixed_clock = on;
+    g_epoch_us = on ? FIXED_EPOCH_US : host_now_us();
+}
+int psp_clock_fixed(void) { return g_fixed_clock; }
+uint64_t psp_clock_now_us(void) { return g_epoch_us + g_vtime_us; }
 /* Parks after which another thread had run -- either it took the CPU while this
  * one was parked, or the park waited for it before taking the CPU back -- and
  * the parks that gave up before the thread they waited for was scheduled. The

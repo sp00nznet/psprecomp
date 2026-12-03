@@ -218,6 +218,13 @@ int  psp_threadman_intr_disabled(void);
 uint64_t psp_threadman_switches(void);
 uint64_t psp_threadman_parks(void);
 uint64_t psp_threadman_vtime_us(void);
+/* A fixed clock, for runs that must repeat: the epoch is a constant
+ * (2008-01-01 00:00 UTC) instead of the host's time at reset, and the libc
+ * time calls follow virtual time. Off by default. psp_clock_now_us() is what
+ * the guest's clocks read: epoch + virtual time. */
+void     psp_clock_set_fixed(int on);
+int      psp_clock_fixed(void);
+uint64_t psp_clock_now_us(void);
 /* Parks after which another thread had run (so the CPU really was handed over),
  * and the ones that gave up before the thread they waited for was scheduled.
  * See the handover in src/hle/threadman.c. */
