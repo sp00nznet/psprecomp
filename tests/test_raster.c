@@ -389,6 +389,56 @@ static void test_textured_sprite(void) {
     end_list();
     CHECK(pixel(5, 3) == texel_id(2, 1), "2x scaled: pixel (5,3) is texel (2,1): 0x%08X", pixel(5, 3));
 
+    /* The same with TFLT linear: pixel (3,3) samples at (1.75, 1.75), between
+     * texels (1..2, 1..2) with weights 12/16 and 4/16: (18,19,34,35) -> 22. */
+    psp_ge_reset();
+    clear_fb();
+    begin_tex_list(3, 2, 2, 0);
+    cmd(0xC6, (1u << 8) | 1u);
+    tvertex(0, 0, 0, 0, 0, 0xFFFFFFFFu);
+    tvertex(1, 8, 8, 4, 4, 0xFFFFFFFFu);
+    cmd(0x04, (6u << 16) | 2);
+    end_list();
+    CHECK(pixel(3, 3) == 0xFF161616u, "2x bilinear: pixel (3,3) blends four texels: 0x%08X", pixel(3, 3));
+
+    /* Minify linear only: the magnified sprite stays nearest... */
+    psp_ge_reset();
+    clear_fb();
+    begin_tex_list(3, 2, 2, 0);
+    cmd(0xC6, 1u);
+    tvertex(0, 0, 0, 0, 0, 0xFFFFFFFFu);
+    tvertex(1, 8, 8, 4, 4, 0xFFFFFFFFu);
+    cmd(0x04, (6u << 16) | 2);
+    end_list();
+    CHECK(pixel(3, 3) == texel_id(1, 1), "2x, minify-only filter: nearest: 0x%08X", pixel(3, 3));
+
+    /* ...and a half-size one blends: pixel (0,0) samples at (1, 1), the
+     * middle of texels (0..1, 0..1): (1,2,17,18) -> 9. */
+    psp_ge_reset();
+    clear_fb();
+    begin_tex_list(3, 2, 2, 0);
+    cmd(0xC6, 1u);
+    tvertex(0, 0, 0, 0, 0, 0xFFFFFFFFu);
+    tvertex(1, 2, 2, 4, 4, 0xFFFFFFFFu);
+    cmd(0x04, (6u << 16) | 2);
+    end_list();
+    CHECK(pixel(0, 0) == 0xFF090909u, "half size, minify filter: blends four texels: 0x%08X", pixel(0, 0));
+
+    /* Linear at 1:1 lands on texel centres: the same as nearest. */
+    psp_ge_reset();
+    clear_fb();
+    begin_tex_list(3, 2, 2, 0);
+    cmd(0xC6, (1u << 8) | 1u);
+    tvertex(0, 10, 20, 0, 0, 0xFFFFFFFFu);
+    tvertex(1, 14, 24, 4, 4, 0xFFFFFFFFu);
+    cmd(0x04, (6u << 16) | 2);
+    end_list();
+    bad = 0;
+    for (int y = 0; y < 4; y++)
+        for (int x = 0; x < 4; x++)
+            if (pixel(10 + x, 20 + y) != texel_id(x, y)) bad++;
+    CHECK(bad == 0, "1:1 bilinear sprite: %d of 16 texels wrong", bad);
+
     /* Modulate: a half-grey vertex colour halves each channel. */
     psp_ge_reset();
     clear_fb();

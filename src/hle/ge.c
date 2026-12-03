@@ -101,6 +101,7 @@
 #define GE_TPSM         0xC3
 #define GE_CLOAD        0xC4
 #define GE_CMODE        0xC5
+#define GE_TFLT         0xC6
 #define GE_TWRAP        0xC7
 #define GE_TFUNC        0xC9
 #define GE_TEC          0xCA
@@ -753,6 +754,10 @@ static void run_list(ge_queue *q) {
             break;
         case GE_TMODE: g_ds.tex_swizzle = arg & 1; break;
         case GE_TPSM:  g_ds.tex_fmt = (int)(arg & 0xF); break;
+        case GE_TFLT:
+            g_ds.tex_min_linear = arg & 1;          /* 1, 5 and 7 are linear within a level */
+            g_ds.tex_mag_linear = (arg >> 8) & 1;
+            break;
         case GE_TWRAP:
             g_ds.tex_clamp_u = arg & 1;
             g_ds.tex_clamp_v = (arg >> 8) & 1;

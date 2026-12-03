@@ -16,6 +16,7 @@
 #include "psprecomp/render.h"
 #include "psprecomp/mem.h"
 
+#include <math.h>
 #include <string.h>
 
 /* ---- shared target state ------------------------------------------------- */
@@ -186,6 +187,35 @@ uint32_t psp_tex_fetch(const psp_draw_state *st, int x, int y) {
     }
 }
 
+/* TFLT's minify or magnify filter from texels per pixel along x (u) and y (v),
+ * as PPSSPP's CalculateSamplingParams: minify once log2 of the larger, in 1/16
+ * steps, is above 0. shortcut: per primitive, no TEXLEVEL mode or bias;
+ * upgrade if a game draws perspective floors or sets 0xC8. */
+static int tex_linear(const psp_draw_state *st, float dudx, float dvdy) {
+    return fabsf(dudx) >= 1.0625f || fabsf(dvdy) >= 1.0625f ? st->tex_min_linear : st->tex_mag_linear;
+}
+
+/* Bilinear: the four texels around (u, v) - 0.5, weighted in 1/16 steps as
+ * PPSSPP's software renderer does. At 1:1 the weights are 0 and this is the
+ * nearest texel. */
+static uint32_t tex_bilinear(const psp_draw_state *st, float u, float v) {
+    const float fu = u - 0.5f, fv = v - 0.5f;
+    const float bu = floorf(fu), bv = floorf(fv);
+    const int x = (int)bu, y = (int)bv;
+    const int wx = (int)((fu - bu) * 16.0f), wy = (int)((fv - bv) * 16.0f);
+    const uint32_t t00 = psp_tex_fetch(st, x, y);
+    if (!wx && !wy) return t00;                 /* on a texel centre: 1:1 sprites and UI */
+    const uint32_t t10 = psp_tex_fetch(st, x + 1, y);
+    const uint32_t t01 = psp_tex_fetch(st, x, y + 1), t11 = psp_tex_fetch(st, x + 1, y + 1);
+    uint32_t out = 0;
+    for (int s = 0; s < 32; s += 8) {
+        const uint32_t top = ((t00 >> s) & 0xFF) * (uint32_t)(16 - wx) + ((t10 >> s) & 0xFF) * (uint32_t)wx;
+        const uint32_t bot = ((t01 >> s) & 0xFF) * (uint32_t)(16 - wx) + ((t11 >> s) & 0xFF) * (uint32_t)wx;
+        out |= ((top * (uint32_t)(16 - wy) + bot * (uint32_t)wy) >> 8) << s;
+    }
+    return out;
+}
+
 /* The texture function combines the texel `t` with the fragment colour `c`. */
 static uint32_t tex_combine(const psp_draw_state *st, uint32_t t, uint32_t c) {
     int r, g, b, a;
@@ -307,7 +337,8 @@ static int depth_pass(int func, int z, int d) {
 
 /* One fragment through the pipeline. `c` is the interpolated vertex colour,
  * `zf` its depth. */
-static void fragment(const psp_draw_state *st, int x, int y, uint32_t c, float u, float v, float zf) {
+static void fragment(const psp_draw_state *st, int x, int y, uint32_t c, float u, float v, float zf,
+                     int linear) {
     if (!g_fb_addr || !g_fb_stride) return;
     if (x < 0 || y < 0 || x >= 480 || y >= 272) return;
     if (x < st->sc_x0 || x > st->sc_x1 || y < st->sc_y0 || y > st->sc_y1) return;
@@ -332,10 +363,16 @@ static void fragment(const psp_draw_state *st, int x, int y, uint32_t c, float u
         }
     } else {
         if (st->tex_enable) {
-            int tx = (int)u, ty = (int)v;
-            if (u < 0 && (float)tx != u) tx--;  /* floor, for negative wraps */
-            if (v < 0 && (float)ty != v) ty--;
-            c = tex_combine(st, psp_tex_fetch(st, tx, ty), c);
+            uint32_t t;
+            if (linear) {
+                t = tex_bilinear(st, u, v);
+            } else {
+                int tx = (int)u, ty = (int)v;
+                if (u < 0 && (float)tx != u) tx--;  /* floor, for negative wraps */
+                if (v < 0 && (float)ty != v) ty--;
+                t = psp_tex_fetch(st, tx, ty);
+            }
+            c = tex_combine(st, t, c);
         }
         if (st->atest && !alpha_pass(st, c)) return;
         if (st->ztest && have_z) {
@@ -401,6 +438,11 @@ static void sw_tri(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c
     const int t0 = (b->y == a->y && b->x > a->x) || b->y < a->y;
     const int t1 = (c->y == b->y && c->x > b->x) || c->y < b->y;
     const int t2 = (a->y == c->y && a->x > c->x) || a->y < c->y;
+    /* du/dx and dv/dy of the triangle's (affine) texture plane. */
+    const float bx = (float)(b->x - a->x), by = (float)(b->y - a->y);
+    const float cx = (float)(c->x - a->x), cy = (float)(c->y - a->y);
+    const int linear = tex_linear(st, ((b->u - a->u) * cy - (c->u - a->u) * by) / (float)area,
+                                  ((c->v - a->v) * bx - (b->v - a->v) * cx) / (float)area);
 
     for (int y = miny; y <= maxy; y++) {
         for (int x = minx; x <= maxx; x++) {
@@ -420,7 +462,7 @@ static void sw_tri(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c
             fragment(st, x, y, col,
                      a->u * la + b->u * lb + c->u * lc,
                      a->v * la + b->v * lb + c->v * lc,
-                     a->z * la + b->z * lb + c->z * lc);
+                     a->z * la + b->z * lb + c->z * lc, linear);
         }
     }
 }
@@ -435,10 +477,11 @@ static void sw_sprite(const psp_vertex *a, const psp_vertex *b, const psp_draw_s
     if (x0 == x1 || y0 == y1) return;
     const float du = (b->u - a->u) / (float)(b->x - a->x);
     const float dv = (b->v - a->v) / (float)(b->y - a->y);
+    const int linear = tex_linear(st, du, dv);
     for (int y = y0; y < y1; y++)
         for (int x = x0; x < x1; x++)
             fragment(st, x, y, b->rgba, a->u + ((float)(x - a->x) + 0.5f) * du,
-                     a->v + ((float)(y - a->y) + 0.5f) * dv, b->z);
+                     a->v + ((float)(y - a->y) + 0.5f) * dv, b->z, linear);
 }
 
 static void sw_draw(int prim, const psp_vertex *v, int count, const psp_draw_state *st) {

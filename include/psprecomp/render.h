@@ -62,6 +62,8 @@ typedef struct {
     int      tex_fmt;        /* TPSM */
     int      tex_swizzle;    /* TMODE bit 0 */
     int      tex_clamp_u, tex_clamp_v;   /* TWRAP */
+    int      tex_min_linear; /* TFLT bit 0: minify bilinearly (mipmap bits ignored) */
+    int      tex_mag_linear; /* TFLT bit 8: magnify bilinearly */
     int      tex_func;       /* TFUNC bits 0-2 */
     int      tex_alpha;      /* TFUNC bit 8: texture alpha is used */
     int      tex_double;     /* TFUNC bit 16: colour doubling */
