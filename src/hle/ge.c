@@ -596,7 +596,12 @@ static void run_list(ge_queue *q) {
     g_ge.lists++;
 
     while (budget--) {
-        if (q->stall && q->list == q->stall) break;   /* caught up to the CPU */
+        /* Caught up to the CPU. Compared through the cache mirrors: one game
+         * starts its list and moves the stall in the uncached mirror (0x4...)
+         * and JUMPs into the cached one, and compared raw the stall was never
+         * met -- the GE ran on into commands and vertices left from an older
+         * frame, and anything new on screen drew from stale or zero data. */
+        if (q->stall && ((q->list ^ q->stall) & PSP_ADDR_MASK) == 0) break;
 
         uint32_t word = psp_read32(q->list);
         uint32_t cmd  = word >> 24;
@@ -829,6 +834,7 @@ static void enqueue(int head) {
      * returning, which is indistinguishable from the game's point of view
      * because every way it can observe progress -- ListSync, DrawSync -- then
      * reports completion. */
+    if (trace_frame()) fprintf(stderr, "GE enqueue%s list %08X stall %08X\n", head ? "Head" : "", q->list, q->stall);
     run_list(q);
     psp_ret(q->id);
 }
@@ -847,14 +853,15 @@ static void hle_ListUpdateStallAddr(void) {
         return;
     }
     q->stall = psp_arg(1) & ~3u;
+    if (trace_frame()) fprintf(stderr, "GE stall %08X\n", q->stall);
     if (!q->done) run_list(q);          /* the new stall released more commands */
     psp_ret(SCE_KERNEL_ERROR_OK);
 }
 
 /* Lists are complete by the time they are enqueued, so every sync succeeds
  * immediately. */
-static void hle_ListSync(void) { psp_ret(SCE_KERNEL_ERROR_OK); }
-static void hle_DrawSync(void) { psp_ret(SCE_KERNEL_ERROR_OK); }
+static void hle_ListSync(void) { if (trace_frame()) fprintf(stderr, "GE listsync\n"); psp_ret(SCE_KERNEL_ERROR_OK); }
+static void hle_DrawSync(void) { if (trace_frame()) fprintf(stderr, "GE drawsync\n"); psp_ret(SCE_KERNEL_ERROR_OK); }
 
 static void hle_Break(void)    { psp_ret(SCE_KERNEL_ERROR_OK); }
 static void hle_Continue(void) { psp_ret(SCE_KERNEL_ERROR_OK); }

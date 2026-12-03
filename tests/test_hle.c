@@ -532,6 +532,20 @@ static void test_ge_display_list(void) {
           "eDRAM is the VRAM window");
     CHECK(call(psp_nid("sceGeEdramGetSize"), 0, 0, 0, 0) == PSP_VRAM_SIZE,
           "eDRAM is 2 MB");
+
+    /* The stall holds when the list and the stall name the same word through
+     * different cache mirrors (one game: stall in 0x4..., list JUMPs to 0x0...). */
+    psp_write32(LIST + 0, 0);                        /* NOP */
+    psp_write32(LIST + 4, 0);                        /* NOP */
+    psp_write32(LIST + 8, 0x0Fu << 24);              /* FINISH */
+    psp_write32(LIST + 12, 0x0Cu << 24);             /* END */
+    before = psp_ge_command_count();
+    qid = call(psp_nid("sceGeListEnQueue"), LIST, (LIST + 8) | 0x40000000u, 0, 0);
+    CHECK(psp_ge_command_count() - before == 2, "stopped at the uncached stall: %llu commands",
+          (unsigned long long)(psp_ge_command_count() - before));
+    call(psp_nid("sceGeListUpdateStallAddr"), qid, 0, 0, 0);
+    CHECK(psp_ge_command_count() - before == 3, "released, ran to FINISH: %llu commands",
+          (unsigned long long)(psp_ge_command_count() - before));
 }
 
 /* A list that jumps to itself must terminate rather than hang the host -- this
