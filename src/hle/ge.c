@@ -128,6 +128,8 @@ typedef struct {
     uint32_t stall;     /* stop before this address; 0 means "no stall" */
     uint32_t base;      /* GE_BASE: high bits for addresses */
     uint32_t origin;
+    uint32_t stack[GE_STACK];   /* CALL return addresses: kept across a stall, as PPSSPP's per-list stack */
+    int      sp;
     int      used;
     int      done;
 } ge_queue;
@@ -589,8 +591,6 @@ static uint32_t fb_vram(void) { return PSP_VRAM_BASE | (g_ge.fbp & (PSP_VRAM_SIZ
  * intermediate state while the CPU is still writing, and without a bound a
  * malformed or partially-written list hangs the host with no diagnostic. */
 static void run_list(ge_queue *q) {
-    uint32_t stack[GE_STACK];
-    int sp = 0;
     uint64_t budget = 1u << 22;
 
     g_ge.lists++;
@@ -633,11 +633,11 @@ static void run_list(ge_queue *q) {
             q->list = (q->base | (arg & 0xFFFFFC));
             break;
         case GE_CALL:
-            if (sp < GE_STACK) stack[sp++] = q->list;
+            if (q->sp < GE_STACK) q->stack[q->sp++] = q->list;
             q->list = (q->base | (arg & 0xFFFFFC));
             break;
         case GE_RET:
-            if (sp > 0) q->list = stack[--sp];
+            if (q->sp > 0) q->list = q->stack[--q->sp];
             break;
         case GE_BJUMP:
             /* Conditional on the bounding-box test, which needs geometry we do

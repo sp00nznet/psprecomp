@@ -357,13 +357,15 @@ static void fragment(const psp_draw_state *st, int x, int y, uint32_t c, float u
     g_pixels++;
 }
 
-static int edge(const psp_vertex *p, const psp_vertex *q, int x, int y) {
-    return (q->x - p->x) * (y - p->y) - (q->y - p->y) * (x - p->x);
+/* 64-bit: a vertex projected far off screen overflows a 32-bit product. */
+static int64_t edge(const psp_vertex *p, const psp_vertex *q, int x, int y) {
+    return (int64_t)(q->x - p->x) * (y - p->y) - (int64_t)(q->y - p->y) * (x - p->x);
 }
 
 /* Twice edge() at the centre of pixel (x, y). */
-static int edge2(const psp_vertex *p, const psp_vertex *q, int x, int y) {
-    return (q->x - p->x) * (2 * (y - p->y) + 1) - (q->y - p->y) * (2 * (x - p->x) + 1);
+static int64_t edge2(const psp_vertex *p, const psp_vertex *q, int x, int y) {
+    return (int64_t)(q->x - p->x) * (2 * (int64_t)(y - p->y) + 1) -
+           (int64_t)(q->y - p->y) * (2 * (int64_t)(x - p->x) + 1);
 }
 
 /* Barycentric fill with integer edge functions, so a shared edge belongs to
@@ -384,8 +386,9 @@ static void sw_tri(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c
     if (maxx > 479) maxx = 479;
     if (maxy > 271) maxy = 271;
 
-    int area = edge(a, b, c->x, c->y);
+    int64_t area = edge(a, b, c->x, c->y);
     if (area == 0) return;
+    const uint32_t flat = c->rgba;   /* the last vertex as given, before the swap */
     if (area < 0) { const psp_vertex *t = b; b = c; c = t; area = -area; }   /* one winding */
     const float inv = 1.0f / (float)(2 * area);
     /* Coverage and attributes are both taken at the pixel centre, as the GE
@@ -401,13 +404,13 @@ static void sw_tri(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c
 
     for (int y = miny; y <= maxy; y++) {
         for (int x = minx; x <= maxx; x++) {
-            int w0 = edge2(a, b, x, y);   /* weight of c */
-            int w1 = edge2(b, c, x, y);   /* weight of a */
-            int w2 = edge2(c, a, x, y);   /* weight of b */
+            int64_t w0 = edge2(a, b, x, y);   /* weight of c */
+            int64_t w1 = edge2(b, c, x, y);   /* weight of a */
+            int64_t w2 = edge2(c, a, x, y);   /* weight of b */
             if (w0 < 0 || w1 < 0 || w2 < 0 || (!w0 && !t0) || (!w1 && !t1) || (!w2 && !t2))
                 continue;
             float la = (float)w1 * inv, lb = (float)w2 * inv, lc = (float)w0 * inv;
-            uint32_t col = c->rgba;
+            uint32_t col = flat;
             if (st->gouraud) {
                 col = rgba((int)(R(a->rgba) * la + R(b->rgba) * lb + R(c->rgba) * lc + 0.5f),
                            (int)(G(a->rgba) * la + G(b->rgba) * lb + G(c->rgba) * lc + 0.5f),

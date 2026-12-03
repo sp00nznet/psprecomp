@@ -150,6 +150,19 @@ static void test_winding(void) {
     end_list();
     CHECK(pixel(20, 20) == 0xFFFFFFFFu, "reversed winding still fills: 0x%08X",
           pixel(20, 20));
+
+    /* Flat shading takes the last vertex's colour whichever way it winds. */
+    psp_ge_reset();
+    clear_fb();
+    begin_list();
+    cmd(0x50, 0);                                  /* SHADE flat */
+    vertex(0, 10, 10, 0xFF0000FFu);
+    vertex(1, 10, 110, 0xFF00FF00u);
+    vertex(2, 110, 10, 0xFFFF0000u);
+    cmd(0x04, (3u << 16) | 3);
+    end_list();
+    CHECK(pixel(20, 20) == 0xFFFF0000u, "flat reversed winding uses the last vertex: 0x%08X",
+          pixel(20, 20));
 }
 
 /* Off-screen geometry must clip, not scribble outside the framebuffer or wrap

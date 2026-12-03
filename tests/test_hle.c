@@ -546,6 +546,22 @@ static void test_ge_display_list(void) {
     call(psp_nid("sceGeListUpdateStallAddr"), qid, 0, 0, 0);
     CHECK(psp_ge_command_count() - before == 3, "released, ran to FINISH: %llu commands",
           (unsigned long long)(psp_ge_command_count() - before));
+
+    /* A stall inside a CALLed list keeps the return address for the RET. */
+    psp_write32(LIST + 0x00, (0x10u << 24) | 0x080000);   /* BASE */
+    psp_write32(LIST + 0x04, (0x0Au << 24) | 0x820020);   /* CALL LIST + 0x20 */
+    psp_write32(LIST + 0x08, 0x0Fu << 24);                /* FINISH */
+    psp_write32(LIST + 0x0C, 0x0Cu << 24);                /* END */
+    psp_write32(LIST + 0x20, 0);                          /* NOP */
+    psp_write32(LIST + 0x24, 0);                          /* NOP: the stall */
+    psp_write32(LIST + 0x28, 0x0Bu << 24);                /* RET */
+    psp_write32(LIST + 0x2C, 0);                          /* NOP: reached only if RET is lost */
+    psp_write32(LIST + 0x30, 0x0Cu << 24);                /* END */
+    before = psp_ge_command_count();
+    qid = call(psp_nid("sceGeListEnQueue"), LIST, LIST + 0x24, 0, 0);
+    call(psp_nid("sceGeListUpdateStallAddr"), qid, 0, 0, 0);
+    CHECK(psp_ge_command_count() - before == 6, "RET after a stall returns to the caller: %llu commands",
+          (unsigned long long)(psp_ge_command_count() - before));
 }
 
 /* A list that jumps to itself must terminate rather than hang the host -- this
