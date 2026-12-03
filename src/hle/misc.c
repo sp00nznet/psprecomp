@@ -276,6 +276,9 @@ static uint64_t host_now_us(void) {
     timespec_get(&ts, TIME_UTC);
     return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
 }
+/* The fixed clock paces audio by virtual time too, or the host's speed decides
+ * how much game time passes per buffer. */
+static uint64_t audio_now_us(void) { return psp_clock_fixed() ? psp_threadman_vtime_us() : host_now_us(); }
 static uint64_t g_audio_due_us[AUDIO_CHANNELS];
 #endif
 
@@ -289,10 +292,11 @@ static void hle_OutputBlocking(void) {
     const uint64_t play_us = (uint64_t)samples * 1000000u / 44100u;
 #if PSPRECOMP_REAL_THREADS
     if (ch < AUDIO_CHANNELS) {
-        uint64_t now = host_now_us();
-        if (g_audio_due_us[ch] < now) g_audio_due_us[ch] = now;   /* underrun */
+        uint64_t now = audio_now_us();
+        /* underrun, or a deadline from the other clock (psp_clock_set_fixed) */
+        if (g_audio_due_us[ch] < now || g_audio_due_us[ch] > now + 1000000u) g_audio_due_us[ch] = now;
         g_audio_due_us[ch] += play_us;
-        while (host_now_us() + play_us < g_audio_due_us[ch]) psp_threadman_yield();
+        while (audio_now_us() + play_us < g_audio_due_us[ch]) psp_threadman_yield();
     }
 #else
     psp_threadman_delay(play_us);

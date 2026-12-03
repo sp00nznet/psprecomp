@@ -221,7 +221,10 @@ uint64_t psp_threadman_vtime_us(void);
 /* A fixed clock, for runs that must repeat: the epoch is a constant
  * (2008-01-01 00:00 UTC) instead of the host's time at reset, and the libc
  * time calls follow virtual time. Off by default. psp_clock_now_us() is what
- * the guest's clocks read: epoch + virtual time. */
+ * the guest's clocks read: epoch + virtual time. With real threads it also
+ * fixes the thread order: the thread that parks picks the next one by priority,
+ * and virtual time jumps to the next park's end when no thread can run. Set it
+ * before any guest thread starts. */
 void     psp_clock_set_fixed(int on);
 int      psp_clock_fixed(void);
 uint64_t psp_clock_now_us(void);

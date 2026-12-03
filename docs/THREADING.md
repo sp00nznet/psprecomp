@@ -43,6 +43,28 @@ reset fails loudly if a guest host thread is still live; it is not a shutdown
 or asynchronous cancellation API. Reset does not itself free guest stack
 allocations; delete the threads or reset SysMem only after guests have ended.
 
+## Fixed thread order
+
+`psp_clock_set_fixed(1)` (before any guest thread starts) makes runs repeat.
+Besides a constant epoch, it takes the choice of the next thread away from the
+host's scheduler:
+
+- The thread that parks picks the next one: of the threads that can run
+  (started and never run, woken, or past the end of their park), the best PSP
+  priority (lowest number), then the one that got the CPU least recently, then
+  the lowest slot. The boot thread goes last. The CPU is handed to that thread
+  directly; nothing waits in host time.
+- When no thread can run, virtual time jumps to the earliest end of a park. So
+  time passes once for all threads, as on one PSP core, instead of once per
+  park, and a park of 1 ms by three threads takes 1 ms, not 3.
+- Audio output waits (`sceAudioOutputBlocking`) follow virtual time too.
+
+It is still cooperative: a thread runs until it parks, and a woken thread of
+higher priority waits for that park. Without the fixed clock (the default),
+the host's scheduler and host time still decide. `tests/test_scheduler.c`
+runs its lifecycle stress in both orders and checks the fixed order's turns
+and times.
+
 ## Approximation boundaries
 
 - `SleepThread` returns after one virtual tick even without a wakeup. A queued
@@ -56,8 +78,10 @@ allocations; delete the threads or reset SysMem only after guests have ended.
   CPU handover can add latency; neither bound is an execution-time guarantee.
 - A CPU handover prefers already-waiting or newly-started guests, with a 20 ms
   host-time deadline. `psp_threadman_handover_expired()` counts fallback events.
-  Priorities and suspend/resume metadata do not implement PSP priority scheduling
-  or forced suspension. Termination is cooperative, not an OS thread kill.
+  In this host order, priorities and suspend/resume metadata do not implement
+  PSP priority scheduling or forced suspension; the fixed order uses priorities
+  only to pick the next thread at a park. Termination is cooperative, not an OS
+  thread kill.
 - Callback/sub-interrupt delivery happens at explicit HLE checkpoints, not from
   an asynchronous hardware interrupt source. Both CB and non-CB waits currently
   deliver callbacks. Variable pools account capacity but do not reserve a
@@ -69,7 +93,9 @@ The HLE suite tests both selected execution contracts. The synthetic scheduler
 suite posts work **after** starting four workers, checks that empty semaphore
 waits cannot succeed early in opt-in mode, checks register/stack/exit-status
 isolation, and exercises 320 create/start/wait/delete lifecycles and eight
-restarts per run. Inline mode instead asserts synchronous completion and the
+restarts per run, with opt-in mode running them in both thread orders and then
+checking the fixed order's turns and virtual times. Inline mode instead
+asserts synchronous completion and the
 would-block timeout. Neither configuration silently skips that suite.
 
 CI is configured for Windows/MSVC, Linux and macOS, with both option values and

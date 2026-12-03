@@ -128,6 +128,11 @@ typedef struct {
      * cannot outlive the thing it describes. */
     int      cpu_pending;
 
+    /* The fixed thread order (see sched_next): when a park ends in virtual time,
+     * and when this thread last got the CPU, for the tie-break. */
+    uint64_t wake_at;
+    uint64_t last_run;
+
     /* Where this thread's registers live while it does not hold the CPU. */
     psp_cpu_state ctx;
 
@@ -142,6 +147,7 @@ typedef struct {
     host_cond  wcv;
     int             wlock_ready;
     int             woken;        /* consumed by the park */
+    int             has_cpu;      /* fixed order: the CPU was handed to this thread */
     int             host_joinable;
 #endif
     int             waiting;      /* 1 while parked */
@@ -269,7 +275,8 @@ static uint64_t g_parks;
 static uint64_t g_wait_gaveup;      /* unbounded waits that ran out of ticks */
 static uint64_t g_vtime_us;         /* see the clock note above */
 static uint64_t g_epoch_us;         /* wall clock at reset, so time never stops */
-static int      g_fixed_clock;      /* psp_clock_set_fixed: a constant epoch instead */
+static int      g_fixed_clock;      /* psp_clock_set_fixed: a constant epoch and a fixed thread order */
+static uint64_t g_run_seq;          /* CPU acquisitions under the fixed order */
 #define FIXED_EPOCH_US (1199145600ull * 1000000ull)   /* 2008-01-01 00:00 UTC */
 
 static uint64_t host_now_us(void) {
@@ -371,6 +378,94 @@ static int handover_wait_locked(void) {
     return 0;
 }
 
+/* ---- the fixed thread order ------------------------------------------------
+ *
+ * With the fixed clock (psp_clock_set_fixed), which thread runs next is not
+ * left to the host's scheduler. The thread giving up the CPU picks the next
+ * one, as a one-core PSP's kernel does: of the threads that can run (started
+ * and never run, woken, or past the end of their park), the best priority
+ * (lowest number), then the one that got the CPU least recently, then the
+ * lowest slot. If none can run, virtual time jumps to the earliest end of a
+ * park. Time then passes once for all threads instead of once per park, and two
+ * runs of the same input take the same turns. Called by the CPU holder only, so
+ * every record it reads was last written under the baton.
+ */
+static psp_thread *const g_boot = &g_thread[MAX_THREADS - 1];
+
+static uint32_t sched_rank(const psp_thread *t) {
+    /* The boot thread only idles once module_start has returned: it goes last. */
+    return t == g_boot ? 0x100u : t->priority;
+}
+
+static psp_thread *sched_next(void) {
+    for (;;) {
+        psp_thread *best = NULL;
+        uint64_t soonest = UINT64_MAX;
+        for (int i = 0; i < MAX_THREADS; i++) {
+            psp_thread *t = &g_thread[i];
+            if (!t->used || !(t->cpu_pending || t->waiting)) continue;
+            if (t->cpu_pending || t->woken || t->wake_at <= g_vtime_us) {
+                if (!best || sched_rank(t) < sched_rank(best) ||
+                    (sched_rank(t) == sched_rank(best) && t->last_run < best->last_run))
+                    best = t;
+            } else if (t->wake_at < soonest) {
+                soonest = t->wake_at;
+            }
+        }
+        if (best || soonest == UINT64_MAX) return best;
+        g_vtime_us = soonest;
+    }
+}
+
+static void cpu_give(psp_thread *t) {
+    host_mutex_lock(&t->wlock);
+    t->has_cpu = 1;
+    host_cond_signal(&t->wcv);
+    host_mutex_unlock(&t->wlock);
+}
+
+static void cpu_take(psp_thread *t) {
+    host_mutex_lock(&t->wlock);
+    while (!t->has_cpu) host_cond_wait(&t->wcv, &t->wlock);   /* a wake's signal only re-checks */
+    t->has_cpu = 0;
+    host_mutex_unlock(&t->wlock);
+    t->last_run = ++g_run_seq;
+    g_switches++;
+}
+
+/* park_us() under the fixed order: no host time anywhere. */
+static int park_fixed(psp_thread *t, uint64_t timeout_us) {
+    t->ctx = psp_cpu;
+    g_current = NULL;
+    host_mutex_lock(&t->wlock);
+    t->waiting = 1;
+    t->woken = 0;
+    host_mutex_unlock(&t->wlock);
+    t->wake_at = g_vtime_us + (timeout_us ? timeout_us : TICK_US);
+
+    psp_thread *n = sched_next();            /* never NULL: t itself is waiting */
+    TRACE_SCHED("%s -> %s at %llu us\n", t->name, n->name, (unsigned long long)g_vtime_us);
+    if (n != t) {
+        g_handovers++;
+        cpu_give(n);
+        cpu_take(t);
+    } else {
+        t->last_run = ++g_run_seq;
+    }
+
+    host_mutex_lock(&t->wlock);
+    int woken = t->woken;
+    t->woken = 0;
+    t->waiting = 0;
+    t->wait_kind = W_NONE;
+    host_mutex_unlock(&t->wlock);
+    g_parks++;
+    t->parks++;
+    psp_cpu = t->ctx;
+    g_current = t;
+    return woken;
+}
+
 /* Give the CPU away and wait to be woken, or for `timeout_us` of *virtual*
  * time. A zero timeout waits for a wakeup only; every caller inside the guest
  * passes a tick, so no wait can be unbounded in practice.
@@ -379,6 +474,7 @@ static int handover_wait_locked(void) {
 static int park_us(uint64_t timeout_us) {
     psp_thread *t = g_tls_me;
     int depth = g_tls_depth;
+    if (g_fixed_clock && t && depth) return park_fixed(t, timeout_us);
 
     if (t) {
         t->ctx = psp_cpu;               /* this IS the context switch */
@@ -553,6 +649,7 @@ void psp_threadman_reset(void) {
     g_handovers = 0;
     g_handovers_expired = 0;
     g_vtime_us = 0;
+    g_run_seq = 0;
     g_epoch_us = g_fixed_clock ? FIXED_EPOCH_US : host_now_us();
 
 #if PSPRECOMP_REAL_THREADS
@@ -615,6 +712,14 @@ uint64_t psp_threadman_parks(void)    { return g_parks; }
 uint64_t psp_threadman_vtime_us(void) { return g_vtime_us; }
 
 void psp_clock_set_fixed(int on) {
+#if PSPRECOMP_REAL_THREADS
+    /* The two thread orders hand the CPU over differently: no switch mid-run. */
+    for (int i = 0; i < MAX_THREADS - 1; i++)
+        if (g_thread[i].host_live) {
+            fputs("psprecomp: psp_clock_set_fixed needs every guest thread ended; unchanged\n", stderr);
+            return;
+        }
+#endif
     g_fixed_clock = on;
     g_epoch_us = on ? FIXED_EPOCH_US : host_now_us();
 }
@@ -791,7 +896,8 @@ static uint32_t wait_loop(int (*ready)(void *), void *ctx, uint64_t timeout_us,
 static void *guest_thread_main(void *arg) {
     psp_thread *t = (psp_thread *)arg;
 
-    baton_acquire();                        /* wait for our turn on the CPU */
+    if (g_fixed_clock) { cpu_take(t); g_tls_depth = 1; }   /* handed over by sched_next */
+    else baton_acquire();                   /* wait for our turn on the CPU */
     g_tls_me = t;
     g_current = t;
 
@@ -846,7 +952,9 @@ static void *guest_thread_main(void *arg) {
 
     /* Give the CPU away for the last time and end this host thread. */
     g_tls_depth = 1;
-    baton_release();
+    psp_thread *n = g_fixed_clock ? sched_next() : NULL;
+    if (n) cpu_give(n);
+    else baton_release();
     return NULL;
 }
 
