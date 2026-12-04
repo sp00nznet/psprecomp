@@ -245,6 +245,42 @@ static void test_transformed_quad(void) {
     CHECK(pixel(300, 64) == EMPTY, "top edge is at y=68: 0x%08X", pixel(300, 64));
 }
 
+/* A floor triangle that runs from in front of the eye to behind it. The GE cuts
+ * it at the near plane and draws the part in front; dropped whole, the floor
+ * under a first-person camera showed black blocks. Perspective with near 1,
+ * far 100, 90 degrees: corners at z -2 land on (120, 204) and (360, 204), and
+ * the near-plane cut runs off the bottom edge between x 60 and 420. */
+static void test_near_clip(void) {
+    psp_ge_reset();
+    clear_fb();
+    g_pc = 0;
+    cmd(0x10, (VERTS >> 8) & 0xFF0000);
+    cmd(0x9C, FB & 0xFFFFFF);
+    cmd(0x9D, ((FB >> 8) & 0xFF0000) | 480);
+    cmd(0x12, (7u << 2) | (3u << 7));               /* 8888, float xyz */
+    cmd(0x01, VERTS & 0xFFFFFF);
+    fcmd(0x42, 240.0f);  fcmd(0x43, -136.0f);
+    fcmd(0x45, 2048.0f); fcmd(0x46, 2048.0f);
+    cmd(0x4C, (2048 - 240) << 4);
+    cmd(0x4D, (2048 - 136) << 4);
+    cmd(0x3E, 0);                                   /* PROJ, column by column */
+    const float proj[16] = { 1, 0, 0, 0,  0, 1, 0, 0,  0, 0, -101.0f / 99, -1,  0, 0, -200.0f / 99, 0 };
+    for (int k = 0; k < 16; k++) fcmd(0x3F, proj[k]);
+    const float tri[3][3] = { { -1, -1, -2 }, { 1, -1, -2 }, { 0, -1, 2 } };
+    for (int i = 0; i < 3; i++) {
+        uint32_t a = VERTS + (uint32_t)i * 16;
+        psp_write32(a, 0xFFFFFFFFu);
+        for (int k = 0; k < 3; k++) psp_write32(a + 4 + (uint32_t)k * 4, fbits(tri[i][k]));
+    }
+    cmd(0x04, (3u << 16) | 3);
+    end_list();
+
+    CHECK(pixel(240, 250) == 0xFFFFFFFFu, "the part in front of the eye draws: 0x%08X", pixel(240, 250));
+    CHECK(pixel(100, 250) == 0xFFFFFFFFu, "out to the cut edges: 0x%08X", pixel(100, 250));
+    CHECK(pixel(70, 250) == EMPTY, "and no further: 0x%08X", pixel(70, 250));
+    CHECK(pixel(240, 200) == EMPTY, "the far edge is at y 204: 0x%08X", pixel(240, 200));
+}
+
 static void test_triangle_strip(void) {
     psp_ge_reset();
     clear_fb();
@@ -775,6 +811,7 @@ int main(void) {
     test_winding();
     test_clipping();
     test_transformed_quad();
+    test_near_clip();
     test_triangle_strip();
     test_framebuffer_is_vram_relative();
     test_textured_sprite();

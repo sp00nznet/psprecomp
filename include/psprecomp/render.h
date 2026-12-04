@@ -23,7 +23,8 @@ typedef struct {
     float    z;              /* depth, 0..65535 */
     uint32_t rgba;
     float    u, v;
-    int      behind;         /* behind the eye: triangles using it are dropped */
+    int      behind;         /* behind the eye: the interpreter clips triangles
+                                that use it, so a backend only drops strays */
 } psp_vertex;
 
 /* GE primitive types, from the PRIM argument's type field. */

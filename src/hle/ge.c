@@ -195,22 +195,24 @@ static void xf_reset(void) {
     g_xf.uscale = g_xf.vscale = 1;
 }
 
-/* Model space to screen pixels. Returns 0 for a point behind the eye.
- * ponytail: no near-plane clipping, so a primitive with any vertex behind the
- * eye is dropped whole; add clipping when 3D scenes lose triangles. */
-static int transform(const float p[3], float *sx, float *sy, float *sz) {
+/* Model space to clip space: world, view, projection. */
+static void to_clip(const float p[3], float c[4]) {
     const float *W = g_xf.world, *V = g_xf.view, *P = g_xf.proj;
-    float w[3], v[3], c[4];
+    float w[3], v[3];
     for (int r = 0; r < 3; r++)
         w[r] = W[r] * p[0] + W[3 + r] * p[1] + W[6 + r] * p[2] + W[9 + r];
     for (int r = 0; r < 3; r++)
         v[r] = V[r] * w[0] + V[3 + r] * w[1] + V[6 + r] * w[2] + V[9 + r];
     for (int r = 0; r < 4; r++)
         c[r] = P[r] * v[0] + P[4 + r] * v[1] + P[8 + r] * v[2] + P[12 + r];
+}
+
+/* Clip space to screen pixels. Returns 0 for a point behind the eye. */
+static int project(const float c[4], psp_vertex *out) {
     if (c[3] <= 0) return 0;
-    *sx = c[0] / c[3] * g_xf.xscale + g_xf.xpos - g_xf.offx;
-    *sy = c[1] / c[3] * g_xf.yscale + g_xf.ypos - g_xf.offy;
-    *sz = c[2] / c[3] * g_xf.zscale + g_xf.zpos;
+    out->x = (int)floorf(c[0] / c[3] * g_xf.xscale + g_xf.xpos - g_xf.offx);
+    out->y = (int)floorf(c[1] / c[3] * g_xf.yscale + g_xf.ypos - g_xf.offy);
+    out->z = c[2] / c[3] * g_xf.zscale + g_xf.zpos;
     return 1;
 }
 
@@ -382,7 +384,7 @@ void psp_ge_dump_stats(FILE *out) {
     }
     fprintf(out, "    pixels written: %llu\n", (unsigned long long)psp_render_pixels());
     if (g_xf.behind)
-        fprintf(out, "    %llu vertices behind the eye; their triangles dropped (no clipping)\n",
+        fprintf(out, "    %llu vertices behind the eye; their triangles cut at the near plane\n",
                 (unsigned long long)g_xf.behind);
     if (psp_render_unsupported_texels())
         fprintf(out, "    %llu texels in an undecoded format (DXT), drawn magenta\n",
@@ -477,7 +479,7 @@ static void read3(uint32_t a, int fmt, int raw, float v[3]) {
 }
 
 static int read_vertex(uint32_t addr, uint32_t vtype, int tex_off, int col_off,
-                       int nrm_off, int pos_off, psp_vertex *out) {
+                       int nrm_off, int pos_off, psp_vertex *out, float clip[4]) {
     float pos[3];
     /* Through mode reads 8/16-bit values as integers; transformed mode reads
      * them as fixed point, signed for positions. */
@@ -524,12 +526,54 @@ static int read_vertex(uint32_t addr, uint32_t vtype, int tex_off, int col_off,
         if (nrm_off >= 0) read3(addr + (uint32_t)nrm_off, (int)VT_NORMAL(vtype), 0, n);
         out->rgba = light_vertex(pos, n, out->rgba);
     }
-    float sx, sy, sz;
-    if (!transform(pos, &sx, &sy, &sz)) { out->behind = 1; g_xf.behind++; return 1; }
-    out->x = (int)floorf(sx);
-    out->y = (int)floorf(sy);
-    out->z = sz;
+    to_clip(pos, clip);
+    if (!project(clip, out)) { out->behind = 1; g_xf.behind++; }
     return 1;
+}
+
+static uint32_t lerp_rgba(uint32_t a, uint32_t b, float t) {
+    uint32_t r = 0;
+    for (int s = 0; s < 32; s += 8) {
+        const float ca = (float)((a >> s) & 0xFF), cb = (float)((b >> s) & 0xFF);
+        r |= (uint32_t)(int)(ca + (cb - ca) * t + 0.5f) << s;
+    }
+    return r;
+}
+
+/* Triangles with a vertex behind the eye, cut at the near plane (z >= -w in
+ * clip space) the way the GE does, and the part in front drawn. Dropped whole,
+ * a wall or floor beside a first-person camera left black blocks at the screen
+ * edge. Only these primitives come here, so the rest draw exactly as before.
+ * Attributes interpolate linearly in clip space, which is exact there. */
+static void draw_clipped(uint32_t type, const psp_vertex *v, const float (*c)[4], uint32_t n) {
+    const uint32_t step = type == PSP_PRIM_TRIANGLES ? 3 : 1;
+    for (uint32_t i = 0; i + 2 < n; i += step) {
+        const uint32_t k[3] = { type == PSP_PRIM_TRIANGLE_FAN ? 0 : i, i + 1, i + 2 };
+        psp_vertex out[4];
+        int m = 0, ok = 1;
+        for (int e = 0; e < 3; e++) {
+            const uint32_t a = k[e], b = k[(e + 1) % 3];
+            const float da = c[a][2] + c[a][3], db = c[b][2] + c[b][3];
+            if (da >= 0) { out[m] = v[a]; ok &= !v[a].behind; m++; }
+            if ((da >= 0) != (db >= 0)) {
+                const float t = da / (da - db);
+                float p[4];
+                for (int r = 0; r < 4; r++) p[r] = c[a][r] + (c[b][r] - c[a][r]) * t;
+                out[m] = v[a];
+                out[m].u = v[a].u + (v[b].u - v[a].u) * t;
+                out[m].v = v[a].v + (v[b].v - v[a].v) * t;
+                out[m].rgba = lerp_rgba(v[a].rgba, v[b].rgba, t);
+                out[m].behind = !project(p, &out[m]);
+                ok &= !out[m].behind;
+                m++;
+            }
+        }
+        if (m < 3 || !ok) continue;
+        if (!g_ds.gouraud)                  /* flat: the original last vertex's colour */
+            for (int j = 0; j < m; j++) out[j].rgba = v[k[2]].rgba;
+        const psp_vertex t[6] = { out[0], out[1], out[2], out[0], out[2], out[m == 4 ? 3 : 2] };
+        psp_render_current()->draw(PSP_PRIM_TRIANGLES, t, m == 4 ? 6 : 3, &g_ds);
+    }
 }
 
 
@@ -562,14 +606,17 @@ static void draw_prim(uint32_t type, uint32_t count) {
     if (isz && !g_ge.iaddr) { g_unsupported += count; return; }
 
     static psp_vertex v[65536];
+    static float clip[65536][4];
     uint32_t n = 0;
+    int behind = 0;
     for (; n < count; n++) {
         uint32_t idx = n;
         if (isz == 1)      idx = psp_read8(g_ge.iaddr + n);
         else if (isz == 2) idx = psp_read16(g_ge.iaddr + n * 2);
         else if (isz == 4) idx = psp_read32(g_ge.iaddr + n * 4);
         if (!read_vertex(g_ge.vaddr + idx * (uint32_t)stride, g_ge.vtype,
-                         tex_off, col_off, nrm_off, pos_off, &v[n])) break;
+                         tex_off, col_off, nrm_off, pos_off, &v[n], clip[n])) break;
+        behind |= v[n].behind;
     }
     /* The GE leaves its read pointer after what a primitive consumed, so the
      * next PRIM continues from there without a new VADDR (or IADDR). */
@@ -579,11 +626,15 @@ static void draw_prim(uint32_t type, uint32_t count) {
     if (trace_frame()) {
         fprintf(stderr, "  mat %08X cbp %08X lt %d tex0 %08X\n", g_material, g_cbp, g_lt.enable,
                 psp_read32(g_ds.tex_addr));
-        for (uint32_t k = 0; k < n && k < 16; k++)
+        for (uint32_t k = 0; k < n && k < 16; k++) {
+            if (v[k].behind) { fprintf(stderr, "  v%u behind the eye\n", k); continue; }
             fprintf(stderr, "  v%u (%d,%d,%.0f) rgba %08X uv %.1f %.1f texel %08X\n", k, v[k].x, v[k].y,
                     (double)v[k].z, v[k].rgba, v[k].u, v[k].v, psp_tex_fetch(&g_ds, (int)v[k].u, (int)v[k].v));
+        }
     }
-    if (n) psp_render_current()->draw((int)type, v, (int)n, &g_ds);
+    if (behind && type >= PSP_PRIM_TRIANGLES && type <= PSP_PRIM_TRIANGLE_FAN)
+        draw_clipped(type, v, (const float (*)[4])clip, n);
+    else if (n) psp_render_current()->draw((int)type, v, (int)n, &g_ds);
 }
 
 /* The framebuffer is always in eDRAM. Games send FBP relative to it, so a high
