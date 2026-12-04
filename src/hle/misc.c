@@ -334,6 +334,58 @@ void psp_misc_reset(void) {
 
 void psp_misc_init(void) { psp_misc_reset(); }
 
+/* ---- sceUtility savedata ---------------------------------------------------
+ *
+ * A savedata dialog is firmware UI: the game fills a SceUtilitySavedataParam,
+ * calls InitStart, polls GetStatus until the dialog finishes, then shuts it
+ * down. With no memory stick and no dialog there is nothing to show, but the
+ * status still has to be answered and the parameter block filled in honestly.
+ *
+ * The layout is the part that is easy to get wrong. In SceUtilitySavedataParam
+ * the four thread ids follow the common header - graphicThread 0x0C,
+ * accessThread 0x10, fontThread 0x14, soundThread 0x18 - so `result` is at
+ * 0x1C and `mode` at 0x60. Measured on a real title, InitStart arrives with
+ * size 0x600, language 1, buttonSwap 1, thread ids 17/19/18/16, result 0 and
+ * mode 0 (SAVE).
+ *
+ * Writing the error code at 0x0C, as if it were `result`, clobbers
+ * graphicThread. And answering a SAVE with LOAD_NO_DATA tells a game its write
+ * failed; a title that saves its language selection then re-opens the selector
+ * forever. So a LOAD with no stick fails and a SAVE succeeds.
+ */
+#define SCE_UTILITY_STATUS_NONE             0
+#define SCE_UTILITY_STATUS_FINISHED         3
+#define SCE_UTILITY_STATUS_SHUTTINGDOWN     4
+#define SCE_UTILITY_SAVEDATA_MODE_LOAD      1
+#define SCE_UTILITY_SAVEDATA_PARAM_RESULT   0x1Cu
+#define SCE_UTILITY_SAVEDATA_PARAM_MODE     0x60u
+#define SCE_UTILITY_SAVEDATA_NO_DATA        0x8011030Bu
+
+static int g_savedata_status = SCE_UTILITY_STATUS_NONE;
+
+static void hle_SavedataInitStart(void) {
+    uint32_t param = psp_arg(0);
+    if (param) {
+        uint32_t mode = psp_read32(param + SCE_UTILITY_SAVEDATA_PARAM_MODE);
+        psp_write32(param + SCE_UTILITY_SAVEDATA_PARAM_RESULT,
+                    (mode == SCE_UTILITY_SAVEDATA_MODE_LOAD)
+                        ? SCE_UTILITY_SAVEDATA_NO_DATA : 0u);
+    }
+    g_savedata_status = SCE_UTILITY_STATUS_FINISHED;
+    psp_ret(0);
+}
+
+static void hle_SavedataGetStatus(void) {
+    int status = g_savedata_status;
+    /* Shutting down finishes immediately here, so the poll after the one that
+     * sees SHUTTINGDOWN sees NONE and the game's loop ends. */
+    if (status == SCE_UTILITY_STATUS_SHUTTINGDOWN) g_savedata_status = SCE_UTILITY_STATUS_NONE;
+    psp_ret((uint32_t)status);
+}
+
+static void hle_SavedataShutdownStart(void) { g_savedata_status = SCE_UTILITY_STATUS_SHUTTINGDOWN; psp_ret(0); }
+static void hle_SavedataUpdate(void)        { psp_ret(0); }
+
 void psp_misc_register(void) {
     psp_hle_register(0x092968F4, "Kernel_Library", "sceKernelCpuSuspendIntr", hle_CpuSuspendIntr);
     psp_hle_register(0x5F10D406, "Kernel_Library", "sceKernelCpuResumeIntr",  hle_CpuResumeIntr);
@@ -383,4 +435,8 @@ void psp_misc_register(void) {
     psp_hle_register(0xCB2E439E, "sceAudio", "sceAudioSetChannelDataLen",    hle_SetChannelDataLen);
     psp_hle_register(0x95FD0C2D, "sceAudio", "sceAudioChangeChannelConfig",  hle_ok);
     psp_hle_register(0xB7E1D8E7, "sceAudio", "sceAudioChangeChannelVolume",  hle_ok);
+    psp_hle_register(0x50C4CD57, "sceUtility", "sceUtilitySavedataInitStart",    hle_SavedataInitStart);
+    psp_hle_register(0x8874DBE0, "sceUtility", "sceUtilitySavedataGetStatus",    hle_SavedataGetStatus);
+    psp_hle_register(0x9790B33C, "sceUtility", "sceUtilitySavedataShutdownStart", hle_SavedataShutdownStart);
+    psp_hle_register(0xD4B95FFB, "sceUtility", "sceUtilitySavedataUpdate",       hle_SavedataUpdate);
 }
