@@ -886,6 +886,44 @@ static void test_callbacks(void) {
           (unsigned long long)psp_power_registered());
 }
 
+
+/* The savedata parameter block: thread ids follow the common header, so
+ * `result` is at 0x1C and `mode` at 0x60. Writing the error code at 0x0C - as
+ * if it were `result` - clobbers graphicThread, and answering a SAVE with
+ * LOAD_NO_DATA tells a game its write failed: a title that saves its language
+ * selection then re-opens the selector forever. */
+static void test_savedata_result(void) {
+    const uint32_t P = 0x08860000u;
+    uint32_t init   = psp_nid("sceUtilitySavedataInitStart");
+    uint32_t status = psp_nid("sceUtilitySavedataGetStatus");
+    uint32_t shut   = psp_nid("sceUtilitySavedataShutdownStart");
+
+    /* SAVE: succeeds, and the thread id above `result` is left alone. */
+    psp_write32(P + 0x00, 0x600u);   /* size */
+    psp_write32(P + 0x0C, 17u);      /* graphicThread */
+    psp_write32(P + 0x1C, 0xDEADu); /* result, stale */
+    psp_write32(P + 0x60, 0u);       /* mode: SAVE */
+    CHECK(call(init, P, 0, 0, 0) == 0, "InitStart returns 0");
+    CHECK(psp_read32(P + 0x1C) == 0, "a save succeeds, result 0 got 0x%X",
+          psp_read32(P + 0x1C));
+    CHECK(psp_read32(P + 0x0C) == 17u, "graphicThread untouched, got 0x%X",
+          psp_read32(P + 0x0C));
+
+    CHECK(call(status, 0, 0, 0, 0) == 3, "status FINISHED while open");
+    CHECK(call(shut, 0, 0, 0, 0) == 0, "ShutdownStart returns 0");
+    CHECK(call(status, 0, 0, 0, 0) == 4, "status SHUTTINGDOWN");
+    CHECK(call(status, 0, 0, 0, 0) == 0, "status NONE after shutdown");
+
+    /* LOAD with no memory stick: fails, which is what shows a selector. */
+    psp_write32(P + 0x1C, 0u);
+    psp_write32(P + 0x60, 1u);       /* mode: LOAD */
+    CHECK(call(init, P, 0, 0, 0) == 0, "InitStart returns 0");
+    CHECK(psp_read32(P + 0x1C) == 0x8011030Bu, "a load without data fails, got 0x%X",
+          psp_read32(P + 0x1C));
+    CHECK(psp_read32(P + 0x0C) == 17u, "graphicThread still untouched, got 0x%X",
+          psp_read32(P + 0x0C));
+}
+
 int main(void) {
     CHECK(psp_mem_init() == 0, "memory init");
     psp_cpu_reset();
@@ -909,6 +947,7 @@ int main(void) {
     test_unimplemented_logging();
     test_sub_interrupts();
     test_callbacks();
+    test_savedata_result();
 
     psp_mem_free();
 
