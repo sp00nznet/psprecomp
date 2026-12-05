@@ -109,6 +109,18 @@
 #define GE_CLEAR        0xD3
 #define GE_SCISSOR1     0xD4
 #define GE_SCISSOR2     0xD5
+#define GE_REGION2      0x16
+#define GE_BCE          0x1D
+#define GE_FGE          0x1F
+#define GE_DTE          0x20
+#define GE_CULL         0x9B
+#define GE_FOG1         0xCD
+#define GE_FOG2         0xCE
+#define GE_FC           0xCF
+#define GE_MINZ         0xD6
+#define GE_MAXZ         0xD7
+#define GE_DITH0        0xE2
+#define GE_DITH3        0xE5
 #define GE_ATST         0xDB
 #define GE_ALPHA        0xDF
 #define GE_SFIX         0xE0
@@ -167,6 +179,9 @@ static struct {
     uint32_t col[4][3];                         /* ambient, diffuse, specular */
 } g_lt;
 static uint32_t g_zbp, g_zbw;
+static float g_fog_end, g_fog_slope;    /* FOG1, FOG2 */
+/* The scissor's far corner as set, and REGION2's: drawing stops at the nearer. */
+static int g_sc_x1, g_sc_y1, g_rg_x2, g_rg_y2;
 
 /* The transform pipeline. Matrices are uploaded one float per command, column
  * by column: world and view are 4x3 (the last column is the translation),
@@ -195,13 +210,14 @@ static void xf_reset(void) {
 }
 
 /* Model space to clip space: world, view, projection. */
-static void to_clip(const float p[3], float c[4]) {
+static void to_clip(const float p[3], float c[4], float *view_z) {
     const float *W = g_xf.m.world, *V = g_xf.m.view, *P = g_xf.m.proj;
     float w[3], v[3];
     for (int r = 0; r < 3; r++)
         w[r] = W[r] * p[0] + W[3 + r] * p[1] + W[6 + r] * p[2] + W[9 + r];
     for (int r = 0; r < 3; r++)
         v[r] = V[r] * w[0] + V[3 + r] * w[1] + V[6 + r] * w[2] + V[9 + r];
+    *view_z = v[2];
     for (int r = 0; r < 4; r++)
         c[r] = P[r] * v[0] + P[4 + r] * v[1] + P[8 + r] * v[2] + P[12 + r];
 }
@@ -342,8 +358,11 @@ void psp_ge_reset(void) {
     g_ds.atest_mask = 0xFF;
     g_ds.tex_w = g_ds.tex_h = 1;
     g_ds.tex_alpha = 1;
-    g_ds.sc_x1 = 479;
-    g_ds.sc_y1 = 271;
+    g_ds.sc_x1 = g_sc_x1 = 479;
+    g_ds.sc_y1 = g_sc_y1 = 271;
+    g_rg_x2 = g_rg_y2 = 1023;
+    g_ds.maxz = 0xFFFF;
+    g_fog_end = g_fog_slope = 0;
     g_ds.zwrite = 1;
     memset(&g_lt, 0, sizeof g_lt);
     g_zbp = g_zbw = 0;
@@ -509,6 +528,7 @@ static int read_vertex(uint32_t addr, uint32_t vtype, int tex_off, int col_off,
     out->w = 0;
     memset(out->clip, 0, sizeof out->clip);
     memset(out->pos, 0, sizeof out->pos);
+    out->fog = 1;
     if (through) {
         /* Through mode's depth is an unsigned 16-bit value. */
         out->x = psp_to_subpixel(truncf(pos[0] * 16.0f));    /* float positions keep their fraction */
@@ -522,7 +542,9 @@ static int read_vertex(uint32_t addr, uint32_t vtype, int tex_off, int col_off,
         out->rgba = light_vertex(pos, n, out->rgba);
     }
     memcpy(out->pos, pos, sizeof out->pos);
-    to_clip(pos, out->clip);
+    float vz;
+    to_clip(pos, out->clip, &vz);
+    if (g_ds.fog) out->fog = (vz + g_fog_end) * g_fog_slope;
     if (!psp_project(&g_xf.m, out->clip, out)) { out->behind = 1; g_xf.behind++; }
     return 1;
 }
@@ -896,8 +918,25 @@ static void walk_list(ge_queue *q) {
             g_ds.sc_y0 = (int)((arg >> 10) & 0x3FF);
             break;
         case GE_SCISSOR2:
-            g_ds.sc_x1 = (int)(arg & 0x3FF);
-            g_ds.sc_y1 = (int)((arg >> 10) & 0x3FF);
+        case GE_REGION2:
+            if (cmd == GE_SCISSOR2) { g_sc_x1 = (int)(arg & 0x3FF); g_sc_y1 = (int)((arg >> 10) & 0x3FF); }
+            else                    { g_rg_x2 = (int)(arg & 0x3FF); g_rg_y2 = (int)((arg >> 10) & 0x3FF); }
+            g_ds.sc_x1 = g_sc_x1 < g_rg_x2 ? g_sc_x1 : g_rg_x2;
+            g_ds.sc_y1 = g_sc_y1 < g_rg_y2 ? g_sc_y1 : g_rg_y2;
+            break;
+
+        case GE_BCE:   g_ds.cull = arg & 1; break;
+        case GE_CULL:  g_ds.cull_ccw = arg & 1; break;
+        case GE_FGE:   g_ds.fog = arg & 1; break;
+        case GE_FOG1:  g_fog_end = f24(arg); break;
+        case GE_FOG2:  g_fog_slope = f24(arg); break;
+        case GE_FC:    g_ds.fog_color = arg; break;
+        case GE_DTE:   g_ds.dither = arg & 1; break;
+        case GE_MINZ:  g_ds.minz = (int)(arg & 0xFFFF); break;
+        case GE_MAXZ:  g_ds.maxz = (int)(arg & 0xFFFF); break;
+        case GE_DITH0: case GE_DITH0 + 1: case GE_DITH0 + 2: case GE_DITH3:
+            for (int x = 0; x < 4; x++)     /* signed 4-bit values, x = 0 in the low nibble */
+                g_ds.dither_matrix[(cmd - GE_DITH0) * 4 + x] = (int8_t)(((int)((arg >> (x * 4)) & 0xF) ^ 8) - 8);
             break;
 
         case GE_ATST:

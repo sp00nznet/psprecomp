@@ -8,11 +8,11 @@
  * against something is a backend whose bugs are indistinguishable from the
  * game's.
  *
- * Per pixel, in order: clear mode short-circuits everything; otherwise vertex
- * colour, texture function, alpha test, depth test, blend, write. Stencil,
- * fog, dithering, colour test and logic ops are not implemented. Vertex
- * positions are 12.4 fixed point, rasterized with PPSSPP's sample points and
- * edge rules.
+ * Per pixel, in PPSSPP's order: depth range; in clear mode only the colour
+ * (dithered) and the buffers the clear names; otherwise vertex colour, texture
+ * function, alpha test, fog, depth test, blend, dither, write. Stencil, colour
+ * test and logic ops are not implemented. Vertex positions are 12.4 fixed
+ * point, rasterized with PPSSPP's sample points and edge rules.
  */
 
 #include "psprecomp/render.h"
@@ -313,7 +313,8 @@ static int factor(int code, int is_src, int ch, uint32_t s, uint32_t d, uint32_t
     }
 }
 
-static uint32_t blend(const psp_draw_state *st, uint32_t s, uint32_t d) {
+/* Dither is added to the blended colour before it is clamped. */
+static uint32_t blend(const psp_draw_state *st, uint32_t s, uint32_t d, int dither) {
     int out[3];
     for (int ch = 0; ch < 3; ch++) {
         int sc = (int)((s >> (ch * 8)) & 0xFF), dc = (int)((d >> (ch * 8)) & 0xFF);
@@ -329,8 +330,10 @@ static uint32_t blend(const psp_draw_state *st, uint32_t s, uint32_t d) {
         }
     }
     /* The alpha byte is the stencil's: fragment() puts the destination's back. */
-    return rgba(out[0], out[1], out[2], (int)A(s));
+    return rgba(out[0] + dither, out[1] + dither, out[2] + dither, (int)A(s));
 }
+
+static uint32_t add_rgb(uint32_t c, int n) { return rgba((int)R(c) + n, (int)G(c) + n, (int)B(c) + n, (int)A(c)); }
 
 /* ---- software backend ---------------------------------------------------- */
 
@@ -361,9 +364,9 @@ static int depth_pass(int func, int z, int d) {
 }
 
 /* One fragment through the pipeline. `c` is the interpolated vertex colour,
- * `zf` its depth. */
+ * `zf` its depth, `fog` its fog factor. */
 static void fragment(const psp_draw_state *st, int x, int y, uint32_t c, float u, float v, float zf,
-                     int linear) {
+                     float fog, int linear) {
     if (!g_fb_addr || !g_fb_stride) return;
     if (x < 0 || y < 0 || x >= 480 || y >= 272) return;
     if (x < st->sc_x0 || x > st->sc_x1 || y < st->sc_y0 || y > st->sc_y1) return;
@@ -375,11 +378,14 @@ static void fragment(const psp_draw_state *st, int x, int y, uint32_t c, float u
     const int z = zf < 0.0f ? 0 : (zf > 65535.0f ? 65535 : (int)(zf + 0.5f));
     const uint32_t zat = st->zaddr + (uint32_t)(y * st->zbw + x) * 2u;
     const int have_z = st->zaddr && st->zbw > 0;
+    if (st->xf && (z < st->minz || z > st->maxz)) return;
+    const int dither = st->dither ? st->dither_matrix[(y & 3) * 4 + (x & 3)] : 0;
 
     if (st->clear) {
         /* Clear mode writes only the buffers its flags name. A depth-only
          * clear leaves the colour alone. */
         if (st->clear_depth && have_z) psp_write16(zat, (uint16_t)z);
+        c = add_rgb(c, dither);
         if (!st->clear_color && !st->clear_alpha) return;
         if (!st->clear_color || !st->clear_alpha) {
             uint32_t d = fb_read(at);
@@ -400,12 +406,20 @@ static void fragment(const psp_draw_state *st, int x, int y, uint32_t c, float u
             c = tex_combine(st, t, c);
         }
         if (st->atest && !alpha_pass(st, c)) return;
+        if (st->fog && st->xf) {
+            /* The factor in 1/256ths, floored, as PPSSPP's ClampFogDepth; rounds up. */
+            const int f = fog >= 1.0f ? 255 : fog > 0.0f ? (int)(fog * 256.0f) : 0;
+            const uint32_t fc = st->fog_color;
+            c = rgba(((int)R(c) * f + (int)R(fc) * (255 - f) + 255) / 256,
+                     ((int)G(c) * f + (int)G(fc) * (255 - f) + 255) / 256,
+                     ((int)B(c) * f + (int)B(fc) * (255 - f) + 255) / 256, (int)A(c));
+        }
         if (st->ztest && have_z) {
             if (!depth_pass(st->zfunc, z, psp_read16(zat))) return;
             if (st->zwrite) psp_write16(zat, (uint16_t)z);
         }
         const uint32_t d = fb_read(at);
-        if (st->blend) c = blend(st, c, d);
+        c = st->blend ? blend(st, c, d, dither) : add_rgb(c, dither);
         /* The framebuffer's alpha byte is the stencil buffer on hardware, and
          * with the stencil test off a draw leaves it alone: only clears write
          * it. Persona blends sprites with 1 - destination alpha and relies on
@@ -443,11 +457,11 @@ static int right_or_bottom(const psp_vertex *r, const psp_vertex *p, const psp_v
 
 /* Barycentric fill with integer edge functions, so a shared edge belongs to
  * exactly one triangle: adjacent geometry neither double-draws nor leaves
- * seams. Both windings are accepted — back-face culling is not implemented, and
- * rejecting one winding would silently drop half of any real model. Colour is
+ * seams. `cull` keeps only triangles whose edge function is >= 0 (1) or <= 0
+ * (-1); 0 draws both windings. Colour is
  * interpolated when the shade model is Gouraud; flat uses the last vertex. */
 static void sw_tri(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c,
-                   const psp_draw_state *st) {
+                   const psp_draw_state *st, int cull) {
     int minx = a->x < b->x ? (a->x < c->x ? a->x : c->x) : (b->x < c->x ? b->x : c->x);
     int maxx = a->x > b->x ? (a->x > c->x ? a->x : c->x) : (b->x > c->x ? b->x : c->x);
     int miny = a->y < b->y ? (a->y < c->y ? a->y : c->y) : (b->y < c->y ? b->y : c->y);
@@ -462,7 +476,7 @@ static void sw_tri(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c
     if (maxy > 271) maxy = 271;
 
     int64_t area = edge(a, b, c->x, c->y);
-    if (area == 0) return;
+    if (area == 0 || (cull > 0 && area < 0) || (cull < 0 && area > 0)) return;
     const uint32_t flat = c->rgba;   /* the last vertex as given, before the swap */
     if (area < 0) { const psp_vertex *t = b; b = c; c = t; area = -area; }   /* one winding */
     const float inv = 1.0f / (float)area;
@@ -505,13 +519,14 @@ static void sw_tri(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c
                            (int)(A(a->rgba) * la + A(b->rgba) * lb + A(c->rgba) * lc + 0.5f));
             }
             const float zf = a->z * la + b->z * lb + c->z * lc;
+            const float fog = a->fog * la + b->fog * lb + c->fog * lc;
             if (persp) {
                 const float pa = la * qa, pb = lb * qb, pc = lc * qc, q = pa + pb + pc;
                 fragment(st, x, y, col, (a->u * pa + b->u * pb + c->u * pc) / q,
-                         (a->v * pa + b->v * pb + c->v * pc) / q, zf, linear);
+                         (a->v * pa + b->v * pb + c->v * pc) / q, zf, fog, linear);
             } else {
                 fragment(st, x, y, col, a->u * la + b->u * lb + c->u * lc,
-                         a->v * la + b->v * lb + c->v * lc, zf, linear);
+                         a->v * la + b->v * lb + c->v * lc, zf, fog, linear);
             }
         }
     }
@@ -568,7 +583,7 @@ static void sw_line(const psp_vertex *a, const psp_vertex *b, const psp_draw_sta
         fragment(st, (int)floor((x0 + (double)dx * (double)i / (double)steps) / SUB),
                  (int)floor((y0 + (double)dy * (double)i / (double)steps) / SUB),
                  col, lerp_uv(a->u, b->u, a, b, t), lerp_uv(a->v, b->v, a, b, t),
-                 a->z + (b->z - a->z) * t, linear);
+                 a->z + (b->z - a->z) * t, a->fog + (b->fog - a->fog) * t, linear);
     }
 }
 
@@ -590,7 +605,7 @@ static void sw_sprite(const psp_vertex *a, const psp_vertex *b, const psp_draw_s
     for (int y = y0; y <= y1; y++)
         for (int x = x0; x <= x1; x++)
             fragment(st, x, y, b->rgba, a->u + (float)(x * SUB + SUB / 2 - a->x) / SUB * du,
-                     a->v + (float)(y * SUB + SUB / 2 - a->y) / SUB * dv, b->z, linear);
+                     a->v + (float)(y * SUB + SUB / 2 - a->y) / SUB * dv, b->z, b->fog, linear);
 }
 
 static uint32_t lerp_rgba(uint32_t a, uint32_t b, float t) {
@@ -606,7 +621,7 @@ static uint32_t lerp_rgba(uint32_t a, uint32_t b, float t) {
  * clip space) the way the GE does, and the part in front drawn. Dropped whole,
  * a wall or floor beside a first-person camera left black blocks at the screen
  * edge. Attributes interpolate linearly in clip space, which is exact there. */
-static void sw_clipped(int prim, const psp_vertex *v, int n, const psp_draw_state *st) {
+static void sw_clipped(int prim, const psp_vertex *v, int n, const psp_draw_state *st, int cull) {
     if (!st->xf) return;                    /* through mode has no "behind" */
     const int step = prim == PSP_PRIM_TRIANGLES ? 3 : 1;
     for (int i = 0; i + 2 < n; i += step) {
@@ -624,6 +639,7 @@ static void sw_clipped(int prim, const psp_vertex *v, int n, const psp_draw_stat
                 for (int r = 0; r < 3; r++) out[m].pos[r] = a->pos[r] + (b->pos[r] - a->pos[r]) * t;
                 out[m].u = a->u + (b->u - a->u) * t;
                 out[m].v = a->v + (b->v - a->v) * t;
+                out[m].fog = a->fog + (b->fog - a->fog) * t;
                 out[m].rgba = lerp_rgba(a->rgba, b->rgba, t);
                 out[m].behind = !psp_project(st->xf, out[m].clip, &out[m]);
                 ok &= !out[m].behind;
@@ -633,33 +649,37 @@ static void sw_clipped(int prim, const psp_vertex *v, int n, const psp_draw_stat
         if (m < 3 || !ok) continue;
         if (!st->gouraud)                   /* flat: the original last vertex's colour */
             for (int j = 0; j < m; j++) out[j].rgba = v[k[2]].rgba;
-        sw_tri(&out[0], &out[1], &out[2], st);
-        if (m == 4) sw_tri(&out[0], &out[2], &out[3], st);
+        const int c = prim == PSP_PRIM_TRIANGLE_STRIP && (i & 1) ? -cull : cull;
+        sw_tri(&out[0], &out[1], &out[2], st, c);
+        if (m == 4) sw_tri(&out[0], &out[2], &out[3], st, c);
     }
 }
 
 static void sw_draw(int prim, const psp_vertex *v, int count, const psp_draw_state *st) {
+    /* Through mode is culled too; clear mode never. Odd strip triangles wind
+     * the other way, so their sense flips; fans and lists keep theirs. */
+    const int cull = st->cull && !st->clear ? (st->cull_ccw ? 1 : -1) : 0;
     if (prim >= PSP_PRIM_TRIANGLES && prim <= PSP_PRIM_TRIANGLE_FAN)
         for (int i = 0; i < count; i++)
-            if (v[i].behind) { sw_clipped(prim, v, count, st); return; }
+            if (v[i].behind) { sw_clipped(prim, v, count, st, cull); return; }
     switch (prim) {
     case PSP_PRIM_SPRITES:
         for (int i = 0; i + 1 < count; i += 2) sw_sprite(&v[i], &v[i + 1], st);
         break;
     case PSP_PRIM_TRIANGLES:
-        for (int i = 0; i + 2 < count; i += 3) sw_tri(&v[i], &v[i + 1], &v[i + 2], st);
+        for (int i = 0; i + 2 < count; i += 3) sw_tri(&v[i], &v[i + 1], &v[i + 2], st, cull);
         break;
     case PSP_PRIM_TRIANGLE_STRIP:
-        for (int i = 0; i + 2 < count; i++) sw_tri(&v[i], &v[i + 1], &v[i + 2], st);
+        for (int i = 0; i + 2 < count; i++) sw_tri(&v[i], &v[i + 1], &v[i + 2], st, (i & 1) ? -cull : cull);
         break;
     case PSP_PRIM_TRIANGLE_FAN:
-        for (int i = 1; i + 1 < count; i++) sw_tri(&v[0], &v[i], &v[i + 1], st);
+        for (int i = 1; i + 1 < count; i++) sw_tri(&v[0], &v[i], &v[i + 1], st, cull);
         break;
     case PSP_PRIM_POINTS:            /* one pixel, with the vertex's own colour */
         for (int i = 0; i < count; i++)
             if (!v[i].behind)
                 fragment(st, px_floor(v[i].x), px_floor(v[i].y), v[i].rgba, v[i].u, v[i].v, v[i].z,
-                         tex_linear(st, 0, 0));
+                         v[i].fog, tex_linear(st, 0, 0));
         break;
     case PSP_PRIM_LINES:
         for (int i = 0; i + 1 < count; i += 2) sw_line(&v[i], &v[i + 1], st);

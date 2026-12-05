@@ -35,6 +35,8 @@ typedef struct {
      * interpolation does. */
     float    clip[4];        /* clip space: x, y, z, w */
     float    pos[3];         /* model space, before WORLD */
+    float    fog;            /* fog factor: 1 none, 0 all fog colour, from
+                                (view z + FOG1) * FOG2; 1 unless fog is on */
 } psp_vertex;
 
 /* The transform a transformed primitive went through. Matrices are in the
@@ -113,7 +115,20 @@ typedef struct {
     int      atest;          /* ATE */
     int      atest_func, atest_ref, atest_mask; /* ATST */
 
-    int      sc_x0, sc_y0, sc_x1, sc_y1;        /* SCISSOR1/2, inclusive */
+    int      sc_x0, sc_y0, sc_x1, sc_y1;        /* SCISSOR1/2, inclusive; the far
+                                                   corner also within REGION2 */
+
+    int      cull;           /* BCE: back-face culling (not in clear mode) */
+    int      cull_ccw;       /* CULL bit 0: keep triangles whose edge function
+                                is >= 0 (0: <= 0); odd strip triangles flip */
+    int      fog;            /* FGE: blend toward fog_color by psp_vertex.fog
+                                (transformed primitives, not clear mode) */
+    uint32_t fog_color;      /* FC */
+    int      dither;         /* DTE: add dither_matrix[(y & 3) * 4 + (x & 3)]
+                                to RGB before clamping */
+    int8_t   dither_matrix[16];                 /* DITH0-3 */
+    int      minz, maxz;     /* MINZ, MAXZ: transformed fragments outside are
+                                dropped, clear mode too */
 
     int      ztest;          /* ZTE */
     int      zfunc;          /* ZTST: 0 never .. 7 greater-or-equal */

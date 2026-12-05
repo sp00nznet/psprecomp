@@ -918,6 +918,104 @@ static void test_subpixel(void) {
           twice, missed, stray);
 }
 
+/* A white transformed quad over (120, 68)-(360, 204), untextured, with depth
+ * `zpos` everywhere; `extra` adds state commands before the PRIM. */
+static void quad_3d(float zpos, void (*extra)(void)) {
+    psp_ge_reset();
+    clear_fb();
+    begin_list();
+    cmd(0x12, VTYPE_3D);
+    fcmd(0x42, 240.0f);  fcmd(0x43, -136.0f);       /* XSCALE, YSCALE */
+    fcmd(0x45, 2048.0f); fcmd(0x46, 2048.0f);       /* XPOS, YPOS */
+    fcmd(0x44, 0.0f);    fcmd(0x47, zpos);          /* ZSCALE, ZPOS */
+    cmd(0x4C, (2048 - 240) << 4);
+    cmd(0x4D, (2048 - 136) << 4);
+    fvertex(0, -0.5f,  0.5f, 0, 0);
+    fvertex(1,  0.5f,  0.5f, 1, 0);
+    fvertex(2, -0.5f, -0.5f, 0, 1);
+    fvertex(3,  0.5f, -0.5f, 1, 1);
+    if (extra) extra();
+    cmd(0x04, (4u << 16) | 4);
+    end_list();
+}
+
+static void maxz_below(void) { cmd(0xD6, 0x1000); cmd(0xD7, 20000); }
+static void fog_half(void) {
+    cmd(0x1F, 1);                                  /* FGE */
+    fcmd(0xCD, 0.5f); fcmd(0xCE, 1.0f);            /* view z 0: (0 + 0.5) * 1 */
+    cmd(0xCF, 0x0000FF);                           /* red */
+}
+
+/* State one game's lists set that the earlier tests leave at defaults:
+ * culling, the drawing region, the depth range, fog and dithering, each as
+ * PPSSPP's software renderer applies it. */
+static void test_ge_features(void) {
+    /* Culling. (10,10) (30,10) (10,30) has a positive edge function; CULL 1
+     * keeps that winding, CULL 0 the other. A strip's odd triangle winds the
+     * other way and flips the sense, so a strip quad is kept or dropped
+     * whole: unflipped, each mode would keep one half. */
+    for (int ccw = 0; ccw < 2; ccw++) {
+        psp_ge_reset();
+        clear_fb();
+        begin_list();
+        cmd(0x12, VTYPE_2DF);
+        cmd(0x1D, 1);                              /* BCE */
+        cmd(0x9B, (uint32_t)ccw);                  /* CULL */
+        subvertex(0, 10, 10, 0xFF0000FFu); subvertex(1, 30, 10, 0xFF0000FFu); subvertex(2, 10, 30, 0xFF0000FFu);
+        subvertex(3, 50, 10, 0xFF00FF00u); subvertex(4, 50, 30, 0xFF00FF00u); subvertex(5, 70, 10, 0xFF00FF00u);
+        cmd(0x04, (3u << 16) | 6);
+        subvertex(6, 90, 10, 0xFFFF0000u); subvertex(7, 110, 10, 0xFFFF0000u);
+        subvertex(8, 90, 30, 0xFFFF0000u); subvertex(9, 110, 30, 0xFFFF0000u);
+        cmd(0x04, (4u << 16) | 4);                 /* continues after the list's vertices */
+        end_list();
+        CHECK((pixel(13, 13) != EMPTY) == ccw, "CULL %d, positive winding: %08X", ccw, pixel(13, 13));
+        CHECK((pixel(53, 13) != EMPTY) == !ccw, "CULL %d, negative winding: %08X", ccw, pixel(53, 13));
+        CHECK((pixel(93, 13) == 0xFFFF0000u) == ccw && (pixel(107, 27) == 0xFFFF0000u) == ccw,
+              "CULL %d, strip quad halves: %08X %08X", ccw, pixel(93, 13), pixel(107, 27));
+    }
+
+    /* REGION2 bounds drawing like the scissor; the nearer far corner wins. */
+    psp_ge_reset();
+    clear_fb();
+    begin_list();
+    cmd(0x12, VTYPE_2DF);
+    cmd(0x16, 19u | (19u << 10));                  /* REGION2 */
+    subvertex(0, 0, 0, 0xFF0000FFu);
+    subvertex(1, 40, 40, 0xFF0000FFu);
+    cmd(0x04, (6u << 16) | 2);
+    end_list();
+    CHECK(pixel(19, 19) == 0xFF0000FFu && pixel(20, 5) == EMPTY && pixel(5, 20) == EMPTY,
+          "region ends at (19, 19): %08X %08X %08X", pixel(19, 19), pixel(20, 5), pixel(5, 20));
+
+    /* MINZ/MAXZ drop transformed fragments outside the range. */
+    quad_3d(30000.0f, NULL);
+    CHECK(pixel(240, 136) == 0xFFFFFFFFu, "depth 30000 within the default range: %08X", pixel(240, 136));
+    quad_3d(30000.0f, maxz_below);
+    CHECK(pixel(240, 136) == EMPTY, "depth 30000 above MAXZ 20000: %08X", pixel(240, 136));
+
+    /* Fog factor 0.5 is 128/256: white moves halfway to red, rounding up. */
+    quad_3d(30000.0f, fog_half);
+    CHECK(pixel(240, 136) == 0xFF8080FFu, "half fog toward red: %08X", pixel(240, 136));
+
+    /* Dither: DITH0's low nibble 0xC is -4 at (0, 0) of each 4x4 cell, added
+     * before clamping; drawn in clear mode as well. */
+    for (int clear = 0; clear < 2; clear++) {
+        psp_ge_reset();
+        clear_fb();
+        begin_list();
+        cmd(0x12, VTYPE_2DF);
+        cmd(0x20, 1);                              /* DTE */
+        cmd(0xE2, 0x00000C);
+        if (clear) cmd(0xD3, 1u | (1u << 8) | (1u << 9));
+        subvertex(0, 8, 8, 0xFF808080u);
+        subvertex(1, 16, 16, 0xFF808080u);
+        cmd(0x04, (6u << 16) | 2);
+        end_list();
+        CHECK(pixel(8, 8) == 0xFF7C7C7Cu && pixel(9, 8) == 0xFF808080u,
+              "dither (clear %d): %08X %08X", clear, pixel(8, 8), pixel(9, 8));
+    }
+}
+
 /* What a backend other than software is told: whole transformed primitives
  * with their transform, a state id that changes with the state, the end of
  * each list, the buffer shown, and CPU access to VRAM (the GE's own reads and
@@ -1117,6 +1215,7 @@ int main(void) {
     test_depth();
     test_samples_at_pixel_centres();
     test_subpixel();
+    test_ge_features();
     test_backend_hooks();
     test_vertex_flow();
     test_lighting();

@@ -57,8 +57,9 @@ typedef struct {
     /* One assembled primitive, in screen space. Vertices carry a 12.4
      * position, colour and texture coordinates in texels, and for transformed
      * primitives their clip-space and model-space positions; `st` carries the
-     * texture, CLUT, texture function, alpha test, blend, clear and scissor
-     * state, the transform (`st->xf`, NULL in through mode) and a state id. */
+     * texture, CLUT, texture function, alpha test, blend, clear, scissor,
+     * fog, dither, depth range and culling state, the transform (`st->xf`,
+     * NULL in through mode) and a state id. */
     void (*draw)(int prim, const psp_vertex *v, int count, const psp_draw_state *st);
 
     /* The interpreter ran out of commands; a good point to flush batched work. */
@@ -103,7 +104,7 @@ What a backend other than software relies on:
 
 | Backend | State | Notes |
 |---|---|---|
-| **software** | Working | The reference. Triangles, strips, fans, sprites, lines and points; perspective-correct texture coordinates for transformed vertices; textures (all formats including DXT, swizzle, CLUTs) through the shared `psp_tex_fetch()`; texture function, alpha test, depth test, blend, clear mode, scissor; lighting and indexed drawing in the interpreter; 12.4 subpixel positions with PPSSPP's sample points and edge rules. Tests assert pixel positions and colours. Not yet: dithering, fog, colour test, logic ops, stencil, per-pixel mip and filter choice. No GPU, no dependencies, runs in CI. |
+| **software** | Working | The reference. Triangles, strips, fans, sprites, lines and points; perspective-correct texture coordinates for transformed vertices; textures (all formats including DXT, swizzle, CLUTs) through the shared `psp_tex_fetch()`; texture function, alpha test, fog, depth test, blend, dithering, clear mode, scissor, drawing region, depth range, back-face culling, in the order of PPSSPP's software renderer; lighting and indexed drawing in the interpreter; 12.4 subpixel positions with PPSSPP's sample points and edge rules. Tests assert pixel positions and colours. Not yet: colour test, logic ops, stencil, per-pixel mip and filter choice. No GPU, no dependencies, runs in CI. |
 | **null** | Working | Counts primitives, draws nothing. What the bring-up host uses when the question is "did it ask to draw". |
 | **sdl3-vulkan** | Not started | The intended presentation path. See below. |
 
