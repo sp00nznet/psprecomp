@@ -1014,6 +1014,21 @@ static void test_ge_features(void) {
         CHECK(pixel(8, 8) == 0xFF7C7C7Cu && pixel(9, 8) == 0xFF808080u,
               "dither (clear %d): %08X %08X", clear, pixel(8, 8), pixel(9, 8));
     }
+
+    /* Morphing: two sets per vertex, 32 bytes a vertex, weighted 1/4 and 3/4.
+     * Through mode blends colour only (as PPSSPP): red and green give 63 red,
+     * 191 green (truncated), and the corners stay the first set's (0,0)-(40,40). */
+    psp_ge_reset();
+    clear_fb();
+    begin_list();
+    cmd(0x12, VTYPE_2DF | (1u << 18));             /* morph count 2 */
+    fcmd(0x2C, 0.25f); fcmd(0x2D, 0.75f);          /* MW0, MW1 */
+    subvertex(0, 0, 0, 0xFF0000FFu);   subvertex(1, 40, 40, 0xFF00FF00u);
+    subvertex(2, 40, 40, 0xFF0000FFu); subvertex(3, 80, 80, 0xFF00FF00u);
+    cmd(0x04, (6u << 16) | 2);
+    end_list();
+    CHECK(pixel(20, 20) == 0xFF00BF3Fu && pixel(50, 50) == EMPTY,
+          "morphed sprite: %08X %08X", pixel(20, 20), pixel(50, 50));
 }
 
 /* What a backend other than software is told: whole transformed primitives

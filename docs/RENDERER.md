@@ -104,7 +104,7 @@ What a backend other than software relies on:
 
 | Backend | State | Notes |
 |---|---|---|
-| **software** | Working | The reference. Triangles, strips, fans, sprites, lines and points; perspective-correct texture coordinates for transformed vertices; textures (all formats including DXT, swizzle, CLUTs) through the shared `psp_tex_fetch()`; texture function, alpha test, fog, depth test, blend, dithering, clear mode, scissor, drawing region, depth range, back-face culling, in the order of PPSSPP's software renderer; lighting and indexed drawing in the interpreter; 12.4 subpixel positions with PPSSPP's sample points and edge rules. Tests assert pixel positions and colours. Not yet: see [Not yet built](#not-yet-built). No GPU, no dependencies, runs in CI. |
+| **software** | Working | The reference. Triangles, strips, fans, sprites, lines and points; perspective-correct texture coordinates for transformed vertices; textures (all formats including DXT, swizzle, CLUTs) through the shared `psp_tex_fetch()`; texture function, alpha test, fog, depth test, blend, dithering, clear mode, scissor, drawing region, depth range, back-face culling, in the order of PPSSPP's software renderer; lighting, indexed drawing and vertex morphing in the interpreter; 12.4 subpixel positions with PPSSPP's sample points and edge rules. Tests assert pixel positions and colours. Not yet: see [Not yet built](#not-yet-built). No GPU, no dependencies, runs in CI. |
 | **null** | Working | Counts primitives, draws nothing. What the bring-up host uses when the question is "did it ask to draw". |
 | **sdl3-vulkan** | Not started | The intended presentation path. See below. |
 
@@ -122,7 +122,6 @@ with PPSSPP's output.
 | Logic ops | LOE 0x28, LOP 0xE6 | Not applied |
 | Colour and alpha write masks | PMSKC 0xE8, PMSKA 0xE9 | All bits written |
 | Skinning (bone matrices, vertex weights) | BOFS 0x2A, BONE 0x2B, VTYPE weights | A primitive with weights is skipped |
-| Morphing | MW0-7 0x2C-0x33, VTYPE morph count | Ignored: the stride counts one vertex set, so a morphed primitive reads the wrong data |
 | Bezier and spline patches | BEZIER 0x05, SPLINE 0x06, PSUB 0x36 | Counted, not drawn |
 | Block transfers (VRAM copies) | TRXSBP 0xB2 .. TRXKICK 0xEA | Not performed |
 | Mip levels and per-pixel filter choice | TBP1-7, TBW1-7, TSIZE1-7, TFLT mip modes, TLEVEL 0xC8 | Level 0 only; one filter per primitive |

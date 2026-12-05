@@ -111,6 +111,8 @@
 #define GE_SCISSOR2     0xD5
 #define GE_REGION2      0x16
 #define GE_BCE          0x1D
+#define GE_MW0          0x2C
+#define GE_MW7          0x33
 #define GE_FGE          0x1F
 #define GE_DTE          0x20
 #define GE_CULL         0x9B
@@ -179,6 +181,7 @@ static struct {
     uint32_t col[4][3];                         /* ambient, diffuse, specular */
 } g_lt;
 static uint32_t g_zbp, g_zbw;
+static float g_morph[8];                /* MW0-7: weights of a morphed vertex's sets */
 static float g_fog_end, g_fog_slope;    /* FOG1, FOG2 */
 /* The scissor's far corner as set, and REGION2's: drawing stops at the nearer. */
 static int g_sc_x1, g_sc_y1, g_rg_x2, g_rg_y2;
@@ -365,6 +368,7 @@ void psp_ge_reset(void) {
     g_fog_end = g_fog_slope = 0;
     g_ds.zwrite = 1;
     memset(&g_lt, 0, sizeof g_lt);
+    memset(g_morph, 0, sizeof g_morph);
     g_zbp = g_zbw = 0;
     xf_reset();
     psp_render_reset_pixels();
@@ -417,8 +421,9 @@ uint64_t psp_ge_vertex_count(void)  { return g_ge.vertices; }
  *    where positions go through world, view and projection and the viewport,
  *    and texture coordinates are normalised and scaled by UV scale/offset.
  *    Transformed vertices are lit (four lights, per vertex) and get a depth.
- *    Skinning, morphing and the texture matrix are not done (docs/RENDERER.md,
- *    "Not yet built"); near-plane clipping is the backend's.
+ *    Morphed vertices blend their sets by MW0-7. Skinning and the texture
+ *    matrix are not done (docs/RENDERER.md, "Not yet built"); near-plane
+ *    clipping is the backend's.
  *  - Position, normal and texture coordinates as 8- or 16-bit or float;
  *    colour as 8888, the 16-bit formats, or none; 8- or 16-bit indices.
  *  - Textures, CLUTs, the texture function, alpha test, depth test, blending,
@@ -437,6 +442,7 @@ uint64_t psp_ge_vertex_count(void)  { return g_ge.vertices; }
 #define VT_POS(v)     (((v) >> 7) & 3)
 #define VT_WEIGHT(v)  (((v) >> 9) & 3)
 #define VT_INDEX(v)   (((v) >> 11) & 3)
+#define VT_MORPHS(v)  ((((v) >> 18) & 7) + 1)
 #define VT_THROUGH(v) (((v) >> 23) & 1)
 
 
@@ -490,41 +496,84 @@ static void read3(uint32_t a, int fmt, int raw, float v[3]) {
     }
 }
 
-static int read_vertex(uint32_t addr, uint32_t vtype, int tex_off, int col_off,
+/* A morphed vertex's 16-bit colour, weighted: PPSSPP scales each field by
+ * 255 / its maximum rather than replicating bits, and 565 is opaque. */
+static void morph_color16(uint32_t c, int fmt, float w, float col[4]) {
+    static const int shift[3][4] = { { 0, 5, 11, 0 }, { 0, 5, 10, 15 }, { 0, 4, 8, 12 } };
+    static const int max[3][4]   = { { 31, 63, 31, 0 }, { 31, 31, 31, 1 }, { 15, 15, 15, 15 } };
+    for (int k = 0; k < 4; k++)
+        col[k] += w * (max[fmt][k] ? (float)((c >> shift[fmt][k]) & (uint32_t)max[fmt][k]) * 255.0f / (float)max[fmt][k]
+                                   : 255.0f);
+}
+
+/* One vertex of `morphs` sets, `onesize` bytes apart. A single set is read as
+ * it is; more are summed with the MW0-7 weights, each component, as PPSSPP's
+ * morph decoders do. */
+static int read_vertex(uint32_t addr, uint32_t vtype, int onesize, int tex_off, int col_off,
                        int nrm_off, int pos_off, psp_vertex *out) {
-    float pos[3];
+    float pos[3] = { 0, 0, 0 }, nrm[3] = { 0, 0, 0 }, col[4] = { 0, 0, 0, 0 };
     /* Through mode reads 8/16-bit values as integers; transformed mode reads
      * them as fixed point, signed for positions. */
     const int through = (int)VT_THROUGH(vtype);
-    out->rgba = g_material;
-    if (col_off >= 0) {
-        if (VT_COLOR(vtype) == 7)
-            out->rgba = psp_read32(addr + (uint32_t)col_off);
-        else    /* 4, 5, 6: 565, 5551, 4444 -- the texture formats, numbered from 4 */
-            out->rgba = psp_color_expand(psp_read16(addr + (uint32_t)col_off),
-                                         (int)VT_COLOR(vtype) - 4);
-    }
-
-    out->u = out->v = 0;
-    if (tex_off >= 0) {
-        uint32_t t = addr + (uint32_t)tex_off;
-        switch (VT_TEX(vtype)) {
-        case 1: out->u = psp_read8(t);  out->v = psp_read8(t + 1);
-                if (!through) { out->u /= 128.0f; out->v /= 128.0f; }
-                break;
-        case 2: out->u = psp_read16(t); out->v = psp_read16(t + 2);
-                if (!through) { out->u /= 32768.0f; out->v /= 32768.0f; }
-                break;
-        default: out->u = psp_read_f32(t); out->v = psp_read_f32(t + 4); break;
-        }
-        if (!through) {     /* normalised, scaled, then in texels */
-            out->u = (out->u * g_xf.uscale + g_xf.uoff) * (float)g_ds.tex_w;
-            out->v = (out->v * g_xf.vscale + g_xf.voff) * (float)g_ds.tex_h;
-        }
-    }
-
+    const int morphs = (int)VT_MORPHS(vtype);
     if (!VT_POS(vtype)) return 0;
-    read3(addr + (uint32_t)pos_off, (int)VT_POS(vtype), through, pos);
+    out->rgba = g_material;
+    out->u = out->v = 0;
+    for (int m = 0; m < morphs; m++) {
+        const uint32_t a = addr + (uint32_t)(m * onesize);
+        const float w = morphs > 1 ? g_morph[m] : 1.0f;
+        if (col_off >= 0) {
+            const int cf = (int)VT_COLOR(vtype);
+            if (morphs == 1)    /* 4, 5, 6: 565, 5551, 4444 -- the texture formats, numbered from 4 */
+                out->rgba = cf == 7 ? psp_read32(a + (uint32_t)col_off)
+                                    : psp_color_expand(psp_read16(a + (uint32_t)col_off), cf - 4);
+            else if (cf == 7)
+                for (int k = 0; k < 4; k++) col[k] += w * (float)psp_read8(a + (uint32_t)col_off + (uint32_t)k);
+            else
+                morph_color16(psp_read16(a + (uint32_t)col_off), cf - 4, w, col);
+        }
+        /* PPSSPP's through-mode decoders morph only colour: uv and position are the first set's. */
+        if (through && m) continue;
+        const float wp = through ? 1.0f : w;
+        if (tex_off >= 0) {
+            const uint32_t t = a + (uint32_t)tex_off;
+            float u, v;
+            switch (VT_TEX(vtype)) {
+            case 1: u = psp_read8(t);  v = psp_read8(t + 1);
+                    if (!through) { u /= 128.0f; v /= 128.0f; }
+                    break;
+            case 2: u = psp_read16(t); v = psp_read16(t + 2);
+                    if (!through) { u /= 32768.0f; v /= 32768.0f; }
+                    break;
+            default: u = psp_read_f32(t); v = psp_read_f32(t + 4); break;
+            }
+            out->u += u * wp;
+            out->v += v * wp;
+        }
+        float p[3];
+        read3(a + (uint32_t)pos_off, (int)VT_POS(vtype), through, p);
+        /* Through mode's 16-bit depth is unsigned. */
+        if (through && VT_POS(vtype) == 2) p[2] = (float)psp_read16(a + (uint32_t)pos_off + 4);
+        for (int k = 0; k < 3; k++) pos[k] += p[k] * wp;
+        if (g_lt.enable && nrm_off >= 0) {
+            float n[3];
+            read3(a + (uint32_t)nrm_off, (int)VT_NORMAL(vtype), 0, n);
+            for (int k = 0; k < 3; k++) nrm[k] += n[k] * w;
+        }
+    }
+    if (col_off >= 0 && morphs > 1) {
+        out->rgba = 0;
+        for (int k = 0; k < 4; k++) {
+            /* Clamped before the conversion: a float out of int range (or NaN) is undefined there. */
+            const float c = col[k];
+            out->rgba |= (uint32_t)(c >= 255.0f ? 255 : c > 0.0f ? (int)c : 0) << (8 * k);
+        }
+    }
+    if (tex_off >= 0 && !through) {     /* normalised, scaled, then in texels */
+        out->u = (out->u * g_xf.uscale + g_xf.uoff) * (float)g_ds.tex_w;
+        out->v = (out->v * g_xf.vscale + g_xf.voff) * (float)g_ds.tex_h;
+    }
+
     out->behind = 0;
     out->w = 0;
     memset(out->clip, 0, sizeof out->clip);
@@ -534,13 +583,12 @@ static int read_vertex(uint32_t addr, uint32_t vtype, int tex_off, int col_off,
         /* Through mode's depth is an unsigned 16-bit value. */
         out->x = psp_to_subpixel(truncf(pos[0] * 16.0f));    /* float positions keep their fraction */
         out->y = psp_to_subpixel(truncf(pos[1] * 16.0f));
-        out->z = VT_POS(vtype) == 2 ? (float)psp_read16(addr + (uint32_t)pos_off + 4) : pos[2];
+        out->z = pos[2];
         return 1;
     }
     if (g_lt.enable) {
-        float n[3] = { 0, 0, 1 };
-        if (nrm_off >= 0) read3(addr + (uint32_t)nrm_off, (int)VT_NORMAL(vtype), 0, n);
-        out->rgba = light_vertex(pos, n, out->rgba);
+        if (nrm_off < 0) nrm[2] = 1;
+        out->rgba = light_vertex(pos, nrm, out->rgba);
     }
     memcpy(out->pos, pos, sizeof out->pos);
     float vz;
@@ -648,8 +696,9 @@ static void draw_prim(uint32_t type, uint32_t count) {
     if (!g_ge.vaddr) { g_unsupported += count; return; }
 
     int tex_off = -1, col_off = -1, nrm_off = -1, pos_off = 0;
-    int stride = vertex_layout(g_ge.vtype, &tex_off, &col_off, &nrm_off, &pos_off);
-    if (!stride) { g_unsupported += count; return; }
+    const int onesize = vertex_layout(g_ge.vtype, &tex_off, &col_off, &nrm_off, &pos_off);
+    if (!onesize) { g_unsupported += count; return; }
+    const int stride = onesize * (int)VT_MORPHS(g_ge.vtype);
 
     /* Indexed: the vertices are vaddr[index[i]], with 8- or 16-bit indices.
      * Format decoding stays here rather than in each backend: the stride
@@ -666,7 +715,7 @@ static void draw_prim(uint32_t type, uint32_t count) {
         if (isz == 1)      idx = psp_read8(g_ge.iaddr + n);
         else if (isz == 2) idx = psp_read16(g_ge.iaddr + n * 2);
         else if (isz == 4) idx = psp_read32(g_ge.iaddr + n * 4);
-        if (!read_vertex(g_ge.vaddr + idx * (uint32_t)stride, g_ge.vtype,
+        if (!read_vertex(g_ge.vaddr + idx * (uint32_t)stride, g_ge.vtype, onesize,
                          tex_off, col_off, nrm_off, pos_off, &v[n])) break;
     }
     /* The GE leaves its read pointer after what a primitive consumed, so the
@@ -927,6 +976,10 @@ static void walk_list(ge_queue *q) {
             break;
 
         case GE_BCE:   g_ds.cull = arg & 1; break;
+        case GE_MW0: case GE_MW0 + 1: case GE_MW0 + 2: case GE_MW0 + 3:
+        case GE_MW0 + 4: case GE_MW0 + 5: case GE_MW0 + 6: case GE_MW7:
+            g_morph[cmd - GE_MW0] = f24(arg);
+            break;
         case GE_CULL:  g_ds.cull_ccw = arg & 1; break;
         case GE_FGE:   g_ds.fog = arg & 1; break;
         case GE_FOG1:  g_fog_end = f24(arg); break;
