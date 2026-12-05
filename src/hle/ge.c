@@ -417,12 +417,13 @@ uint64_t psp_ge_vertex_count(void)  { return g_ge.vertices; }
  *    where positions go through world, view and projection and the viewport,
  *    and texture coordinates are normalised and scaled by UV scale/offset.
  *    Transformed vertices are lit (four lights, per vertex) and get a depth.
- *    Skinning, morphing, the texture matrix and near-plane clipping are not
- *    done.
+ *    Skinning, morphing and the texture matrix are not done (docs/RENDERER.md,
+ *    "Not yet built"); near-plane clipping is the backend's.
  *  - Position, normal and texture coordinates as 8- or 16-bit or float;
  *    colour as 8888, the 16-bit formats, or none; 8- or 16-bit indices.
  *  - Textures, CLUTs, the texture function, alpha test, depth test, blending,
- *    clear mode and scissor are decoded into psp_draw_state for the backend.
+ *    clear mode, scissor and region, fog, dithering, culling and the depth
+ *    range are decoded into psp_draw_state for the backend.
  *
  * The point is to close the loop from display list to visible pixels so the
  * rest can be measured against something. Everything omitted is omitted

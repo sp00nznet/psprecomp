@@ -104,9 +104,41 @@ What a backend other than software relies on:
 
 | Backend | State | Notes |
 |---|---|---|
-| **software** | Working | The reference. Triangles, strips, fans, sprites, lines and points; perspective-correct texture coordinates for transformed vertices; textures (all formats including DXT, swizzle, CLUTs) through the shared `psp_tex_fetch()`; texture function, alpha test, fog, depth test, blend, dithering, clear mode, scissor, drawing region, depth range, back-face culling, in the order of PPSSPP's software renderer; lighting and indexed drawing in the interpreter; 12.4 subpixel positions with PPSSPP's sample points and edge rules. Tests assert pixel positions and colours. Not yet: colour test, logic ops, stencil, per-pixel mip and filter choice. No GPU, no dependencies, runs in CI. |
+| **software** | Working | The reference. Triangles, strips, fans, sprites, lines and points; perspective-correct texture coordinates for transformed vertices; textures (all formats including DXT, swizzle, CLUTs) through the shared `psp_tex_fetch()`; texture function, alpha test, fog, depth test, blend, dithering, clear mode, scissor, drawing region, depth range, back-face culling, in the order of PPSSPP's software renderer; lighting and indexed drawing in the interpreter; 12.4 subpixel positions with PPSSPP's sample points and edge rules. Tests assert pixel positions and colours. Not yet: see [Not yet built](#not-yet-built). No GPU, no dependencies, runs in CI. |
 | **null** | Working | Counts primitives, draws nothing. What the bring-up host uses when the question is "did it ask to draw". |
 | **sdl3-vulkan** | Not started | The intended presentation path. See below. |
+
+## Not yet built
+
+GE features neither the interpreter nor the software backend handles yet. Persona sends
+none of them past its library's start-up, so they wait for a game that does; each needs
+the same treatment as the rest: PPSSPP's rule, a `test_raster.c` case, and a comparison
+with PPSSPP's output.
+
+| Feature | Commands | Today |
+|---|---|---|
+| Stencil test and stencil ops (the framebuffer alpha) | STE 0x24, STST 0xDC, SOP 0xDD | A draw leaves the alpha byte alone; only clears write it |
+| Colour test | CTE 0x27, CTST 0xD8, CREF 0xD9, CMSK 0xDA | Every fragment passes |
+| Logic ops | LOE 0x28, LOP 0xE6 | Not applied |
+| Colour and alpha write masks | PMSKC 0xE8, PMSKA 0xE9 | All bits written |
+| Skinning (bone matrices, vertex weights) | BOFS 0x2A, BONE 0x2B, VTYPE weights | A primitive with weights is skipped |
+| Morphing | MW0-7 0x2C-0x33, VTYPE morph count | Ignored: the stride counts one vertex set, so a morphed primitive reads the wrong data |
+| Bezier and spline patches | BEZIER 0x05, SPLINE 0x06, PSUB 0x36 | Counted, not drawn |
+| Block transfers (VRAM copies) | TRXSBP 0xB2 .. TRXKICK 0xEA | Not performed |
+| Mip levels and per-pixel filter choice | TBP1-7, TBW1-7, TSIZE1-7, TFLT mip modes, TLEVEL 0xC8 | Level 0 only; one filter per primitive |
+| Texture projection and environment mapping | TMAP 0xC0, TEXSHADELS 0xC1, TMS/TMATRIX 0x40-0x41 | UV mapping only |
+| Bounding-box test | BBOX 0x07, BJUMP 0x09 | Never jumps: the enclosed draws always run |
+| Signals and finish callbacks | SIGNAL 0x0E, `sceGeSetCallback` | Ignored |
+| Fog with an infinite or NaN FOG1/FOG2 | FOG1 0xCD, FOG2 0xCE | PPSSPP special-cases these; plain arithmetic here |
+
+Interface work still open for a GPU backend:
+
+- **Batched draws**: one call per primitive today. `st->id` lets a backend batch by itself;
+  a vertex-range call would save the copying.
+- **GPU-drawn VRAM read by the interpreter**: a CLUT load or texture fetch from VRAM a GPU
+  backend has drawn into is not reported to the backend before the read.
+- **Fog for a redraw**: FOG1 and FOG2 are not in `psp_xform`, so a backend drawing a
+  primitive again through another view cannot recompute `psp_vertex.fog`.
 
 ## The SDL3 + Vulkan backend, when it happens
 
