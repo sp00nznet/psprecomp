@@ -289,7 +289,7 @@ Neither can be linked into an MIT toolkit, and neither needs to be:
 |---|---|---|
 | [uofw](https://github.com/uofw/uofw) | **MIT** | A complete reverse engineering of the PSP firmware in readable C. The reference for the HLE layer. |
 | [pspsdk](https://github.com/pspdev/pspsdk) | **BSD** | Headers and the published ABI for `sceGu` / `sceKernel` / `sceAudio`. (`tools/PrxEncrypter` is GPL-3.0 and excluded.) |
-| **PPSSPP** | GPLv2+ | **Oracle only** — run as a separate process and compared against. No code copied, linked, or vendored. |
+| **PPSSPP** | GPLv2+ | **Oracle** — run as a separate process and compared against — and a behaviour reference: its software renderer's source was read for the rasterizer's exact rules, which are written fresh (see [docs/RENDERER.md](docs/RENDERER.md#prior-art)). No code copied, linked, or vendored. |
 | [pspautotests](https://github.com/hrydgard/pspautotests) | — | A hardware-validated behavioural corpus to check the runtime against. |
 
 Same arrangement `ps3recomp` has with RPCS3 and `lynxrecomp` has with Handy: the
@@ -305,8 +305,9 @@ Outside PRs are welcome; [CONTRIBUTING.md](CONTRIBUTING.md) says how.
 ## Legal
 
 This project contains no Sony code, no firmware images, and no decryption keys.
-It is a clean-room toolkit built from published documentation and MIT/BSD
-reverse-engineering work. Recompiling a game requires a dump you made from
+It is built from published documentation, MIT/BSD reverse-engineering work and
+observed emulator behaviour; the rasterizer's rules were also read from
+PPSSPP's source and written fresh, with no code copied. Recompiling a game requires a dump you made from
 media you own.
 
 ## License

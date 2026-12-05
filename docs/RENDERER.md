@@ -151,8 +151,15 @@ link.
 independently built an SDL3 + Vulkan GE backend, validated against PPSSPP's
 software renderer. It demonstrates the approach is sound.
 
-This design was written from the GE's documented behaviour and the shape of our
-existing interpreter, not from reading theirs — deliberately, because that
-project incorporates GPL code from PPSSPP in parts of its HLE and psprecomp
-keeps a hard MIT boundary. Their *result* is evidence the problem is tractable;
-their *implementation* is not something this project can borrow from.
+This design was written from the GE's documented behaviour and the shape of the
+existing interpreter, not from reading that project's code: it incorporates GPL
+code from PPSSPP in parts of its HLE. Their *result* is evidence the problem is
+tractable; their *implementation* is not something this project borrows from.
+
+PPSSPP's own source (GPLv2+) was read as a behaviour reference for the software
+backend's exact rules: where a pixel samples and which edge owns it, how lines
+and sprites cover pixels, and the per-pixel order of depth range, alpha test,
+fog, depth test, blend and dither with their rounding. Those rules are written
+fresh in `src/render.c` and `src/hle/ge.c`, credited where they apply; no
+PPSSPP code is copied, linked or vendored, and the result is checked against
+PPSSPP's output as an oracle (see [ORACLE.md](ORACLE.md)).
