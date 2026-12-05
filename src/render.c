@@ -10,13 +10,15 @@
  *
  * Per pixel, in order: clear mode short-circuits everything; otherwise vertex
  * colour, texture function, alpha test, depth test, blend, write. Stencil,
- * fog, dithering, colour test and logic ops are not implemented.
+ * fog, dithering, colour test and logic ops are not implemented. Vertex
+ * positions are whole pixels (no subpixel precision).
  */
 
 #include "psprecomp/render.h"
 #include "psprecomp/mem.h"
 
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* ---- shared target state ------------------------------------------------- */
@@ -438,11 +440,18 @@ static void sw_tri(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c
     const int t0 = (b->y == a->y && b->x > a->x) || b->y < a->y;
     const int t1 = (c->y == b->y && c->x > b->x) || c->y < b->y;
     const int t2 = (a->y == c->y && a->x > c->x) || a->y < c->y;
-    /* du/dx and dv/dy of the triangle's (affine) texture plane. */
+    /* du/dx and dv/dy of the triangle's texture plane, taken as affine. */
     const float bx = (float)(b->x - a->x), by = (float)(b->y - a->y);
     const float cx = (float)(c->x - a->x), cy = (float)(c->y - a->y);
     const int linear = tex_linear(st, ((b->u - a->u) * cy - (c->u - a->u) * by) / (float)area,
                                   ((c->v - a->v) * bx - (b->v - a->v) * cx) / (float)area);
+    /* Transformed vertices of different depths: u/w, v/w and 1/w interpolate
+     * on screen, as on the GE, so textures don't bend across a wall. Colour
+     * and depth stay screen-linear (the GE doesn't correct them). Through mode
+     * and equal w keep the plain affine sum. */
+    const int persp = a->w > 0 && b->w > 0 && c->w > 0 && !(a->w == b->w && b->w == c->w);
+    const float qa = persp ? 1.0f / a->w : 1.0f, qb = persp ? 1.0f / b->w : 1.0f,
+                qc = persp ? 1.0f / c->w : 1.0f;
 
     for (int y = miny; y <= maxy; y++) {
         for (int x = minx; x <= maxx; x++) {
@@ -459,11 +468,68 @@ static void sw_tri(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c
                            (int)(B(a->rgba) * la + B(b->rgba) * lb + B(c->rgba) * lc + 0.5f),
                            (int)(A(a->rgba) * la + A(b->rgba) * lb + A(c->rgba) * lc + 0.5f));
             }
-            fragment(st, x, y, col,
-                     a->u * la + b->u * lb + c->u * lc,
-                     a->v * la + b->v * lb + c->v * lc,
-                     a->z * la + b->z * lb + c->z * lc, linear);
+            const float zf = a->z * la + b->z * lb + c->z * lc;
+            if (persp) {
+                const float pa = la * qa, pb = lb * qb, pc = lc * qc, q = pa + pb + pc;
+                fragment(st, x, y, col, (a->u * pa + b->u * pb + c->u * pc) / q,
+                         (a->v * pa + b->v * pb + c->v * pc) / q, zf, linear);
+            } else {
+                fragment(st, x, y, col, a->u * la + b->u * lb + c->u * lc,
+                         a->v * la + b->v * lb + c->v * lc, zf, linear);
+            }
         }
+    }
+}
+
+/* Texture coordinate t of the way from a to b, perspective-correct when both
+ * are transformed vertices, as in sw_tri. */
+static float lerp_uv(float ua, float ub, const psp_vertex *a, const psp_vertex *b, float t) {
+    if (a->w > 0 && b->w > 0 && a->w != b->w) {
+        const float pa = (1.0f - t) / a->w, pb = t / b->w;
+        return (ua * pa + ub * pb) / (pa + pb);
+    }
+    return ua + (ub - ua) * t;
+}
+
+/* Narrows [lo, hi) to the steps i at which p0 + d * i / steps can fall in
+ * [0, size), with a step of slack; 0 if none can. A vertex projected far
+ * away makes a line of billions of steps, nearly all off screen. */
+static int line_span(double p0, int64_t d, int64_t steps, int size, double *lo, double *hi) {
+    if (!d) return p0 >= 0 && p0 < size && *lo < *hi;
+    double t0 = -p0 * (double)steps / (double)d, t1 = (size - p0) * (double)steps / (double)d;
+    if (t0 > t1) { const double t = t0; t0 = t1; t1 = t; }
+    if (t0 - 1 > *lo) *lo = t0 - 1;
+    if (t1 + 1 < *hi) *hi = t1 + 1;
+    return *lo < *hi;
+}
+
+/* A line, matching what PPSSPP draws: max(|dx|, |dy|) steps from
+ * a, the end pixel left out, so a strip draws each joint once. A line running
+ * left or up starts one pixel back, so it covers the same pixels as the line
+ * drawn the other way. Flat shading takes the second vertex's colour. */
+static void sw_line(const psp_vertex *a, const psp_vertex *b, const psp_draw_state *st) {
+    if (a->behind || b->behind) return;
+    /* 64-bit, as in edge(): a vertex projected far off screen overflows int. */
+    const int64_t dx = (int64_t)b->x - a->x, dy = (int64_t)b->y - a->y;
+    const int64_t steps = llabs(dx) > llabs(dy) ? llabs(dx) : llabs(dy);
+    if (!steps) return;
+    const double x0 = dx < 0 ? a->x - 1.0 : a->x, y0 = dy < 0 ? a->y - 1.0 : a->y;
+    double lo = 0, hi = (double)steps;   /* only the steps that can land on screen */
+    if (!line_span(x0, dx, steps, 480, &lo, &hi) || !line_span(y0, dy, steps, 272, &lo, &hi)) return;
+    const int linear = tex_linear(st, (b->u - a->u) / (float)steps, (b->v - a->v) / (float)steps);
+    for (int64_t i = (int64_t)lo; (double)i < hi; i++) {
+        const float t = (float)i / (float)steps;
+        uint32_t col = b->rgba;
+        if (st->gouraud) {
+            col = 0;
+            for (int s = 0; s < 32; s += 8)
+                col |= (uint32_t)(((a->rgba >> s & 0xFF) * (uint64_t)(steps - i) +
+                                   (b->rgba >> s & 0xFF) * (uint64_t)i) / (uint64_t)steps) << s;
+        }
+        fragment(st, (int)floor(x0 + (double)dx * (double)i / (double)steps),
+                 (int)floor(y0 + (double)dy * (double)i / (double)steps),
+                 col, lerp_uv(a->u, b->u, a, b, t), lerp_uv(a->v, b->v, a, b, t),
+                 a->z + (b->z - a->z) * t, linear);
     }
 }
 
@@ -498,8 +564,19 @@ static void sw_draw(int prim, const psp_vertex *v, int count, const psp_draw_sta
     case PSP_PRIM_TRIANGLE_FAN:
         for (int i = 1; i + 1 < count; i++) sw_tri(&v[0], &v[i], &v[i + 1], st);
         break;
+    case PSP_PRIM_POINTS:            /* one pixel, with the vertex's own colour */
+        for (int i = 0; i < count; i++)
+            if (!v[i].behind)
+                fragment(st, v[i].x, v[i].y, v[i].rgba, v[i].u, v[i].v, v[i].z, tex_linear(st, 0, 0));
+        break;
+    case PSP_PRIM_LINES:
+        for (int i = 0; i + 1 < count; i += 2) sw_line(&v[i], &v[i + 1], st);
+        break;
+    case PSP_PRIM_LINE_STRIP:
+        for (int i = 0; i + 1 < count; i++) sw_line(&v[i], &v[i + 1], st);
+        break;
     default:
-        break;                       /* points, lines: not yet */
+        break;
     }
 }
 

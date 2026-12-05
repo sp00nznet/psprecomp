@@ -25,6 +25,8 @@ typedef struct {
     float    u, v;
     int      behind;         /* behind the eye: the interpreter clips triangles
                                 that use it, so a backend only drops strays */
+    float    w;              /* clip-space w of a transformed vertex, for
+                                perspective-correct u and v; 0 in through mode */
 } psp_vertex;
 
 /* GE primitive types, from the PRIM argument's type field. */

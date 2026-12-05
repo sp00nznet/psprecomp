@@ -213,6 +213,7 @@ static int project(const float c[4], psp_vertex *out) {
     out->x = (int)floorf(c[0] / c[3] * g_xf.xscale + g_xf.xpos - g_xf.offx);
     out->y = (int)floorf(c[1] / c[3] * g_xf.yscale + g_xf.ypos - g_xf.offy);
     out->z = c[2] / c[3] * g_xf.zscale + g_xf.zpos;
+    out->w = c[3];
     return 1;
 }
 
@@ -514,6 +515,7 @@ static int read_vertex(uint32_t addr, uint32_t vtype, int tex_off, int col_off,
     if (!VT_POS(vtype)) return 0;
     read3(addr + (uint32_t)pos_off, (int)VT_POS(vtype), through, pos);
     out->behind = 0;
+    out->w = 0;
     if (through) {
         /* Through mode's depth is an unsigned 16-bit value. */
         out->x = (int)pos[0];

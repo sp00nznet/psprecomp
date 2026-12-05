@@ -281,6 +281,119 @@ static void test_near_clip(void) {
     CHECK(pixel(240, 200) == EMPTY, "the far edge is at y 204: 0x%08X", pixel(240, 200));
 }
 
+/* A textured floor running from z -2 (screen y 204) to z -6 (y 158.7), v 1 at
+ * the near edge and 0 at the far one. The texel boundary v = 0.5 lies at z -4,
+ * screen y 170; affine interpolation puts it at the screen midpoint, y 181. */
+static void test_perspective_texture(void) {
+    for (int y = 0; y < 2; y++)
+        for (int x = 0; x < 2; x++)
+            psp_write32(TEX + (uint32_t)(y * 2 + x) * 4, 0xFF000000u | (uint32_t)(0x40 * (y * 2 + x + 1)));
+    psp_ge_reset();
+    clear_fb();
+    g_pc = 0;
+    cmd(0x10, (VERTS >> 8) & 0xFF0000);
+    cmd(0x9C, FB & 0xFFFFFF);
+    cmd(0x9D, ((FB >> 8) & 0xFF0000) | 480);
+    cmd(0x12, VTYPE_3D);
+    cmd(0x01, VERTS & 0xFFFFFF);
+    fcmd(0x42, 240.0f);  fcmd(0x43, -136.0f);
+    fcmd(0x45, 2048.0f); fcmd(0x46, 2048.0f);
+    cmd(0x4C, (2048 - 240) << 4);
+    cmd(0x4D, (2048 - 136) << 4);
+    cmd(0x3E, 0);
+    const float proj[16] = { 1, 0, 0, 0,  0, 1, 0, 0,  0, 0, -101.0f / 99, -1,  0, 0, -200.0f / 99, 0 };
+    for (int k = 0; k < 16; k++) fcmd(0x3F, proj[k]);
+    cmd(0x1E, 1);                                   /* 2x2 8888 texture, replace */
+    cmd(0xA0, TEX & 0xFFFFFF);
+    cmd(0xA8, ((TEX >> 8) & 0xFF0000) | 2);
+    cmd(0xB8, (1u << 8) | 1u);
+    cmd(0xC3, 3);
+    cmd(0xC9, 3);
+    const float q[4][5] = { { -1, -1, -2, 0, 1 }, { 1, -1, -2, 1, 1 }, { -1, -1, -6, 0, 0 }, { 1, -1, -6, 1, 0 } };
+    for (int i = 0; i < 4; i++) {
+        fvertex(i, q[i][0], q[i][1], q[i][3], q[i][4]);
+        psp_write32(VERTS + (uint32_t)i * 24 + 20, fbits(q[i][2]));
+    }
+    cmd(0x04, (4u << 16) | 4);
+    end_list();
+
+    CHECK(pixel(200, 165) == 0xFF000040u, "far half shows texel row 0: 0x%08X", pixel(200, 165));
+    CHECK(pixel(200, 175) == 0xFF0000C0u, "row 1 starts at y 170, not the affine 181: 0x%08X",
+          pixel(200, 175));
+}
+
+/* Lines and points, in through mode. A line draws max(|dx|, |dy|) pixels and
+ * leaves out its end pixel; one drawn right to left covers the same pixels as
+ * the other way. */
+static void test_lines_and_points(void) {
+    psp_ge_reset();
+    clear_fb();
+    begin_list();
+    vertex(0, 10, 20, 0xFFFFFFFFu);  vertex(1, 20, 20, 0xFFFFFFFFu);
+    cmd(0x04, (1u << 16) | 2);                     /* lines */
+    end_list();
+    CHECK(psp_ge_pixels() == 10, "a 10-pixel line draws 10 pixels: %llu", (unsigned long long)psp_ge_pixels());
+    CHECK(pixel(10, 20) == 0xFFFFFFFFu && pixel(19, 20) == 0xFFFFFFFFu, "line covers 10..19");
+    CHECK(pixel(20, 20) == EMPTY, "the end pixel is left out: 0x%08X", pixel(20, 20));
+
+    psp_ge_reset();
+    clear_fb();
+    begin_list();
+    vertex(0, 20, 30, 0xFFFFFFFFu);  vertex(1, 10, 30, 0xFFFFFFFFu);
+    vertex(2, 50, 60, 0xFFFFFFFFu);  vertex(3, 55, 65, 0xFFFFFFFFu);
+    cmd(0x04, (1u << 16) | 4);
+    end_list();
+    CHECK(pixel(10, 30) == 0xFFFFFFFFu && pixel(19, 30) == 0xFFFFFFFFu && pixel(20, 30) == EMPTY,
+          "a line drawn leftwards covers 10..19 too");
+    CHECK(pixel(50, 60) == 0xFFFFFFFFu && pixel(54, 64) == 0xFFFFFFFFu && pixel(55, 65) == EMPTY,
+          "a diagonal steps both ways");
+
+    /* A strip shares its joints: 10 + 10 pixels, the corner once. */
+    psp_ge_reset();
+    clear_fb();
+    begin_list();
+    vertex(0, 100, 100, 0xFFFFFFFFu);  vertex(1, 110, 100, 0xFFFFFFFFu);  vertex(2, 110, 110, 0xFFFFFFFFu);
+    cmd(0x04, (2u << 16) | 3);                     /* line strip */
+    end_list();
+    CHECK(psp_ge_pixels() == 20, "strip pixel count: %llu (want 20)", (unsigned long long)psp_ge_pixels());
+    CHECK(pixel(110, 100) == 0xFFFFFFFFu && pixel(110, 110) == EMPTY, "strip corner drawn, end left out");
+
+    /* Gouraud starts at the first vertex's colour; flat takes the second's. */
+    psp_ge_reset();
+    clear_fb();
+    begin_list();
+    cmd(0x50, 1);                                  /* SHADE gouraud */
+    vertex(0, 10, 40, 0xFF0000FFu);  vertex(1, 20, 40, 0xFFFF0000u);
+    cmd(0x04, (1u << 16) | 2);
+    cmd(0x50, 0);                                  /* SHADE flat */
+    vertex(2, 10, 50, 0xFF0000FFu);  vertex(3, 20, 50, 0xFFFF0000u);
+    cmd(0x04, (1u << 16) | 2);
+    vertex(4, 300, 200, 0xFF00FF00u);
+    cmd(0x04, (0u << 16) | 1);                     /* points */
+    end_list();
+    CHECK(pixel(10, 40) == 0xFF0000FFu, "gouraud line starts at the first colour: 0x%08X", pixel(10, 40));
+    CHECK(pixel(15, 40) != 0xFF0000FFu && pixel(15, 40) != 0xFFFF0000u, "and blends: 0x%08X", pixel(15, 40));
+    CHECK(pixel(10, 50) == 0xFFFF0000u, "flat line uses the second colour: 0x%08X", pixel(10, 50));
+    CHECK(pixel(300, 200) == 0xFF00FF00u && pixel(301, 200) == EMPTY, "a point is one pixel");
+
+    /* Vertices a billion pixels away (float through-mode positions): only the
+     * on-screen part is walked, and it lands where the full walk would. */
+    psp_ge_reset();
+    clear_fb();
+    begin_list();
+    cmd(0x12, VTYPE_3D | (1u << 23));
+    fvertex(0, 10, 20, 0, 0);       fvertex(1, 2e9f, 20, 0, 0);
+    fvertex(2, -1e9f, -1e9f, 0, 0); fvertex(3, 1e9f, 1e9f, 0, 0);
+    cmd(0x04, (1u << 16) | 4);
+    end_list();
+    CHECK(psp_ge_pixels() == 470 + 272, "far lines: %llu pixels (want 470 + 272)",
+          (unsigned long long)psp_ge_pixels());
+    CHECK(pixel(10, 20) == 0xFFFFFFFFu && pixel(479, 20) == 0xFFFFFFFFu && pixel(9, 20) == EMPTY,
+          "a far line runs from its start to the screen edge");
+    CHECK(pixel(0, 0) == 0xFFFFFFFFu && pixel(271, 271) == 0xFFFFFFFFu && pixel(1, 0) == EMPTY,
+          "a far diagonal crosses the screen on x = y");
+}
+
 static void test_triangle_strip(void) {
     psp_ge_reset();
     clear_fb();
@@ -812,6 +925,8 @@ int main(void) {
     test_clipping();
     test_transformed_quad();
     test_near_clip();
+    test_perspective_texture();
+    test_lines_and_points();
     test_triangle_strip();
     test_framebuffer_is_vram_relative();
     test_textured_sprite();
