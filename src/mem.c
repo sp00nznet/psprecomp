@@ -3,6 +3,7 @@
 #include "psprecomp/mem.h"
 #include "psprecomp/dispatch.h"
 #include "psprecomp/cpu.h"
+#include "psprecomp/render.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,9 +23,10 @@ void psp_mem_vram_quiet(int delta) { g_vram_quiet += delta; }
 
 _Static_assert(PSP_VRAM_SIZE >> 16 <= 32, "one page bit per 64 KB of VRAM");
 
-static void note_vram(uint32_t addr, int write) {
+static void note_vram(uint32_t addr, uint32_t width, int write) {
     const uint32_t off = (addr & PSP_ADDR_MASK) - PSP_VRAM_BASE;
     if (off >= PSP_VRAM_SIZE || g_vram_quiet) return;
+    psp_render_vram_access(addr, width, write);   /* before the read: a GPU backend downloads */
     if (write) {
         if (!psp_mem_vram.writes++) psp_mem_vram.wfn = psp_trace_last();
         psp_mem_vram.wpages |= 1u << (off >> 16);
@@ -169,7 +171,7 @@ void *psp_mem_ptr(uint32_t addr, uint32_t size) {
     void *p = psp_mem_ptr(addr, (uint32_t)sizeof(TYPE)); \
     if (!p) { bad_access(addr, 0, (int)sizeof(TYPE)); return 0; }      \
     note_read(addr, (uint32_t)sizeof(TYPE));         \
-    note_vram(addr, 0);                              \
+    note_vram(addr, (uint32_t)sizeof(TYPE), 0);                              \
     TYPE v;                                          \
     memcpy(&v, p, sizeof v);                         \
     return v;
@@ -183,7 +185,7 @@ float    psp_read_f32(uint32_t addr) { READ_BODY(float)  }
     void *p = psp_mem_ptr(addr, (uint32_t)sizeof(TYPE)); \
     if (!p) { bad_access(addr, 1, (int)sizeof(TYPE)); return; }         \
     note_write(addr, (uint32_t)sizeof(TYPE));                    \
-    note_vram(addr, 1);                                          \
+    note_vram(addr, (uint32_t)sizeof(TYPE), 1);                                          \
     memcpy(p, &val, sizeof(TYPE));
 
 void psp_write8 (uint32_t addr, uint8_t  val) { WRITE_BODY(uint8_t)  }

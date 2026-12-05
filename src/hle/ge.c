@@ -148,6 +148,8 @@ static uint64_t g_unsupported;     /* vertices in a format we do not read */
 /* Draw state handed to the backend with every primitive, and the raw words it
  * is decoded from where one value spans two commands. */
 static psp_draw_state g_ds;
+static psp_draw_state g_ds_last;   /* the last primitive's, for its id */
+static int g_clut_loaded;          /* a CLOAD since the last primitive */
 static uint32_t g_tbp, g_tbw, g_cbp, g_psm;
 static uint8_t  g_clut[1024];      /* the GE's CLUT cache, filled by CLOAD */
 /* A vertex with no colour takes the material colour: AMC's RGB, AMA's alpha. */
@@ -171,12 +173,9 @@ static uint32_t g_zbp, g_zbw;
  * projection is 4x4. The viewport maps clip space into the GE's 4096-wide
  * drawing space, and the offset moves the screen's top-left within it. */
 static struct {
-    float world[12], view[12], proj[16];
+    psp_xform m;                        /* matrices, viewport and offset */
     int   wi, vi, pi;
-    float xscale, yscale, xpos, ypos;
-    float offx, offy;                   /* pixels */
     float uscale, vscale, uoff, voff;
-    float zscale, zpos;
     uint64_t behind;                    /* vertices behind the eye */
 } g_xf;
 
@@ -189,15 +188,15 @@ static float f24(uint32_t arg) {
 
 static void xf_reset(void) {
     memset(&g_xf, 0, sizeof g_xf);
-    g_xf.world[0] = g_xf.world[4] = g_xf.world[8] = 1;
-    g_xf.view[0] = g_xf.view[4] = g_xf.view[8] = 1;
-    g_xf.proj[0] = g_xf.proj[5] = g_xf.proj[10] = g_xf.proj[15] = 1;
+    g_xf.m.world[0] = g_xf.m.world[4] = g_xf.m.world[8] = 1;
+    g_xf.m.view[0] = g_xf.m.view[4] = g_xf.m.view[8] = 1;
+    g_xf.m.proj[0] = g_xf.m.proj[5] = g_xf.m.proj[10] = g_xf.m.proj[15] = 1;
     g_xf.uscale = g_xf.vscale = 1;
 }
 
 /* Model space to clip space: world, view, projection. */
 static void to_clip(const float p[3], float c[4]) {
-    const float *W = g_xf.world, *V = g_xf.view, *P = g_xf.proj;
+    const float *W = g_xf.m.world, *V = g_xf.m.view, *P = g_xf.m.proj;
     float w[3], v[3];
     for (int r = 0; r < 3; r++)
         w[r] = W[r] * p[0] + W[3 + r] * p[1] + W[6 + r] * p[2] + W[9 + r];
@@ -205,27 +204,6 @@ static void to_clip(const float p[3], float c[4]) {
         v[r] = V[r] * w[0] + V[3 + r] * w[1] + V[6 + r] * w[2] + V[9 + r];
     for (int r = 0; r < 4; r++)
         c[r] = P[r] * v[0] + P[4 + r] * v[1] + P[8 + r] * v[2] + P[12 + r];
-}
-
-/* A screen position in 1/16 pixels, held within +-2^29 (2^25 pixels): a
- * vertex just in front of the eye projects billions of pixels away, and a
- * float out of int's range has no defined conversion. The renderer's edge
- * products stay within 64 bits at this bound. */
-static int to_sub(float f) {
-    const float lim = (float)(1 << 29);
-    return f != f ? 0 : (int)floorf(f < -lim ? -lim : (f > lim ? lim : f));
-}
-
-/* Clip space to screen position, 12.4. The GE rounds to the subpixel
- * up from 0.625, as PPSSPP's ClipToScreen (x * 16 + 0.375, offset in 12.4).
- * Returns 0 for a point behind the eye. */
-static int project(const float c[4], psp_vertex *out) {
-    if (c[3] <= 0) return 0;
-    out->x = to_sub((c[0] * g_xf.xscale / c[3] + g_xf.xpos) * 16.0f + 0.375f - g_xf.offx * 16.0f);
-    out->y = to_sub((c[1] * g_xf.yscale / c[3] + g_xf.ypos) * 16.0f + 0.375f - g_xf.offy * 16.0f);
-    out->z = c[2] / c[3] * g_xf.zscale + g_xf.zpos;
-    out->w = c[3];
-    return 1;
 }
 
 /* ---- lighting ------------------------------------------------------------ */
@@ -246,7 +224,7 @@ static float norm3(float v[3]) {
  * the viewer along +z, all scaled by distance attenuation and the spot cone.
  * Alpha is the ambient material's. */
 static uint32_t light_vertex(const float p[3], const float n[3], uint32_t vcol) {
-    const float *W = g_xf.world;
+    const float *W = g_xf.m.world;
     float wp[3], wn[3];
     for (int r = 0; r < 3; r++) {
         wp[r] = W[r] * p[0] + W[3 + r] * p[1] + W[6 + r] * p[2] + W[9 + r];
@@ -352,6 +330,8 @@ void psp_ge_reset(void) {
     memset(g_queue, 0, sizeof g_queue);
     memset(&g_ge, 0, sizeof g_ge);
     memset(&g_ds, 0, sizeof g_ds);
+    memset(&g_ds_last, 0, sizeof g_ds_last);
+    g_clut_loaded = 0;
     memset(g_clut, 0, sizeof g_clut);
     g_tbp = g_tbw = g_cbp = 0;
     g_psm = 3;
@@ -491,7 +471,7 @@ static void read3(uint32_t a, int fmt, int raw, float v[3]) {
 }
 
 static int read_vertex(uint32_t addr, uint32_t vtype, int tex_off, int col_off,
-                       int nrm_off, int pos_off, psp_vertex *out, float clip[4]) {
+                       int nrm_off, int pos_off, psp_vertex *out) {
     float pos[3];
     /* Through mode reads 8/16-bit values as integers; transformed mode reads
      * them as fixed point, signed for positions. */
@@ -527,10 +507,12 @@ static int read_vertex(uint32_t addr, uint32_t vtype, int tex_off, int col_off,
     read3(addr + (uint32_t)pos_off, (int)VT_POS(vtype), through, pos);
     out->behind = 0;
     out->w = 0;
+    memset(out->clip, 0, sizeof out->clip);
+    memset(out->pos, 0, sizeof out->pos);
     if (through) {
         /* Through mode's depth is an unsigned 16-bit value. */
-        out->x = to_sub(truncf(pos[0] * 16.0f));    /* float positions keep their fraction */
-        out->y = to_sub(truncf(pos[1] * 16.0f));
+        out->x = psp_to_subpixel(truncf(pos[0] * 16.0f));    /* float positions keep their fraction */
+        out->y = psp_to_subpixel(truncf(pos[1] * 16.0f));
         out->z = VT_POS(vtype) == 2 ? (float)psp_read16(addr + (uint32_t)pos_off + 4) : pos[2];
         return 1;
     }
@@ -539,56 +521,11 @@ static int read_vertex(uint32_t addr, uint32_t vtype, int tex_off, int col_off,
         if (nrm_off >= 0) read3(addr + (uint32_t)nrm_off, (int)VT_NORMAL(vtype), 0, n);
         out->rgba = light_vertex(pos, n, out->rgba);
     }
-    to_clip(pos, clip);
-    if (!project(clip, out)) { out->behind = 1; g_xf.behind++; }
+    memcpy(out->pos, pos, sizeof out->pos);
+    to_clip(pos, out->clip);
+    if (!psp_project(&g_xf.m, out->clip, out)) { out->behind = 1; g_xf.behind++; }
     return 1;
 }
-
-static uint32_t lerp_rgba(uint32_t a, uint32_t b, float t) {
-    uint32_t r = 0;
-    for (int s = 0; s < 32; s += 8) {
-        const float ca = (float)((a >> s) & 0xFF), cb = (float)((b >> s) & 0xFF);
-        r |= (uint32_t)(int)(ca + (cb - ca) * t + 0.5f) << s;
-    }
-    return r;
-}
-
-/* Triangles with a vertex behind the eye, cut at the near plane (z >= -w in
- * clip space) the way the GE does, and the part in front drawn. Dropped whole,
- * a wall or floor beside a first-person camera left black blocks at the screen
- * edge. Only these primitives come here, so the rest draw exactly as before.
- * Attributes interpolate linearly in clip space, which is exact there. */
-static void draw_clipped(uint32_t type, const psp_vertex *v, const float (*c)[4], uint32_t n) {
-    const uint32_t step = type == PSP_PRIM_TRIANGLES ? 3 : 1;
-    for (uint32_t i = 0; i + 2 < n; i += step) {
-        const uint32_t k[3] = { type == PSP_PRIM_TRIANGLE_FAN ? 0 : i, i + 1, i + 2 };
-        psp_vertex out[4];
-        int m = 0, ok = 1;
-        for (int e = 0; e < 3; e++) {
-            const uint32_t a = k[e], b = k[(e + 1) % 3];
-            const float da = c[a][2] + c[a][3], db = c[b][2] + c[b][3];
-            if (da >= 0) { out[m] = v[a]; ok &= !v[a].behind; m++; }
-            if ((da >= 0) != (db >= 0)) {
-                const float t = da / (da - db);
-                float p[4];
-                for (int r = 0; r < 4; r++) p[r] = c[a][r] + (c[b][r] - c[a][r]) * t;
-                out[m] = v[a];
-                out[m].u = v[a].u + (v[b].u - v[a].u) * t;
-                out[m].v = v[a].v + (v[b].v - v[a].v) * t;
-                out[m].rgba = lerp_rgba(v[a].rgba, v[b].rgba, t);
-                out[m].behind = !project(p, &out[m]);
-                ok &= !out[m].behind;
-                m++;
-            }
-        }
-        if (m < 3 || !ok) continue;
-        if (!g_ds.gouraud)                  /* flat: the original last vertex's colour */
-            for (int j = 0; j < m; j++) out[j].rgba = v[k[2]].rgba;
-        const psp_vertex t[6] = { out[0], out[1], out[2], out[0], out[2], out[m == 4 ? 3 : 2] };
-        psp_render_current()->draw(PSP_PRIM_TRIANGLES, t, m == 4 ? 6 : 3, &g_ds);
-    }
-}
-
 
 /* PSPRECOMP_TRACE_GE=<frame> logs every primitive drawn during that vblank:
  * what it is, its vertex format, and the texture state it is drawn with. A
@@ -700,17 +637,14 @@ static void draw_prim(uint32_t type, uint32_t count) {
     if (isz && !g_ge.iaddr) { g_unsupported += count; return; }
 
     static psp_vertex v[65536];
-    static float clip[65536][4];
     uint32_t n = 0;
-    int behind = 0;
     for (; n < count; n++) {
         uint32_t idx = n;
         if (isz == 1)      idx = psp_read8(g_ge.iaddr + n);
         else if (isz == 2) idx = psp_read16(g_ge.iaddr + n * 2);
         else if (isz == 4) idx = psp_read32(g_ge.iaddr + n * 4);
         if (!read_vertex(g_ge.vaddr + idx * (uint32_t)stride, g_ge.vtype,
-                         tex_off, col_off, nrm_off, pos_off, &v[n], clip[n])) break;
-        behind |= v[n].behind;
+                         tex_off, col_off, nrm_off, pos_off, &v[n])) break;
     }
     /* The GE leaves its read pointer after what a primitive consumed, so the
      * next PRIM continues from there without a new VADDR (or IADDR). */
@@ -727,9 +661,18 @@ static void draw_prim(uint32_t type, uint32_t count) {
                     (double)v[k].z, v[k].rgba, v[k].u, v[k].v, psp_tex_fetch(&g_ds, (int)v[k].u, (int)v[k].v));
         }
     }
-    if (behind && type >= PSP_PRIM_TRIANGLES && type <= PSP_PRIM_TRIANGLE_FAN)
-        draw_clipped(type, v, (const float (*)[4])clip, n);
-    else if (n) psp_render_current()->draw((int)type, v, (int)n, &g_ds);
+    if (!n) return;
+    /* A new id when the state differs from the last primitive's. CLOAD
+     * changes the CLUT's bytes behind the same pointer, so it forces one. */
+    g_ds.xf = NULL;
+    g_ds.id = g_ds_last.id;
+    if (g_clut_loaded || memcmp(&g_ds, &g_ds_last, sizeof g_ds)) {
+        g_ds.id++;
+        g_ds_last = g_ds;
+        g_clut_loaded = 0;
+    }
+    g_ds.xf = VT_THROUGH(g_ge.vtype) ? NULL : &g_xf.m;
+    psp_render_current()->draw((int)type, v, (int)n, &g_ds);
 }
 
 /* The framebuffer is always in eDRAM. Games send FBP relative to it, so a high
@@ -748,6 +691,7 @@ static void walk_list(ge_queue *q);
 static void run_list(ge_queue *q) {
     psp_mem_vram_quiet(+1);
     walk_list(q);
+    psp_render_current()->finish();
     psp_mem_vram_quiet(-1);
 }
 
@@ -850,21 +794,21 @@ static void walk_list(ge_queue *q) {
             break;
 
         case GE_WMS:   g_xf.wi = (int)(arg & 0xF); break;
-        case GE_WORLD: if (g_xf.wi < 12) g_xf.world[g_xf.wi++] = f24(arg); break;
+        case GE_WORLD: if (g_xf.wi < 12) g_xf.m.world[g_xf.wi++] = f24(arg); break;
         case GE_VMS:   g_xf.vi = (int)(arg & 0xF); break;
-        case GE_VIEW:  if (g_xf.vi < 12) g_xf.view[g_xf.vi++] = f24(arg); break;
+        case GE_VIEW:  if (g_xf.vi < 12) g_xf.m.view[g_xf.vi++] = f24(arg); break;
         case GE_PMS:   g_xf.pi = (int)(arg & 0xF); break;
-        case GE_PROJ:  if (g_xf.pi < 16) g_xf.proj[g_xf.pi++] = f24(arg); break;
-        case GE_XSCALE:  g_xf.xscale = f24(arg); break;
-        case GE_YSCALE:  g_xf.yscale = f24(arg); break;
-        case GE_XPOS:    g_xf.xpos = f24(arg); break;
-        case GE_YPOS:    g_xf.ypos = f24(arg); break;
+        case GE_PROJ:  if (g_xf.pi < 16) g_xf.m.proj[g_xf.pi++] = f24(arg); break;
+        case GE_XSCALE:  g_xf.m.xscale = f24(arg); break;
+        case GE_YSCALE:  g_xf.m.yscale = f24(arg); break;
+        case GE_XPOS:    g_xf.m.xpos = f24(arg); break;
+        case GE_YPOS:    g_xf.m.ypos = f24(arg); break;
         case GE_USCALE:  g_xf.uscale = f24(arg); break;
         case GE_VSCALE:  g_xf.vscale = f24(arg); break;
         case GE_UOFFSET: g_xf.uoff = f24(arg); break;
         case GE_VOFFSET: g_xf.voff = f24(arg); break;
-        case GE_OFFSETX: g_xf.offx = (float)(arg & 0xFFFF) / 16.0f; break;   /* 12.4 */
-        case GE_OFFSETY: g_xf.offy = (float)(arg & 0xFFFF) / 16.0f; break;
+        case GE_OFFSETX: g_xf.m.offx = (float)(arg & 0xFFFF) / 16.0f; break;   /* 12.4 */
+        case GE_OFFSETY: g_xf.m.offy = (float)(arg & 0xFFFF) / 16.0f; break;
 
         case GE_TME:   g_ds.tex_enable = arg & 1; break;
         case GE_ABE:   g_ds.blend = arg & 1; break;
@@ -884,8 +828,8 @@ static void walk_list(ge_queue *q) {
         case GE_ZTE:    g_ds.ztest = arg & 1; break;
         case GE_ZTST:   g_ds.zfunc = (int)(arg & 7); break;
         case GE_ZMSK:   g_ds.zwrite = !(arg & 1); break;
-        case GE_ZSCALE: g_xf.zscale = f24(arg); break;
-        case GE_ZPOS:   g_xf.zpos = f24(arg); break;
+        case GE_ZSCALE: g_xf.m.zscale = f24(arg); break;
+        case GE_ZPOS:   g_xf.m.zpos = f24(arg); break;
         case GE_ZBP:
         case GE_ZBW:
             if (cmd == GE_ZBP) g_zbp = arg; else g_zbw = arg;
@@ -932,6 +876,7 @@ static void walk_list(ge_queue *q) {
             uint32_t n = (arg & 0x3F) * 32u;
             if (n > sizeof g_clut) n = sizeof g_clut;
             for (uint32_t i = 0; i < n; i++) g_clut[i] = psp_read8(g_cbp + i);
+            g_clut_loaded = 1;
             if (vram_log() && in_vram(g_cbp)) {
                 char s[80];
                 snprintf(s, sizeof s, "clut from VRAM 0x%06X, %u bytes", voff(g_cbp), n);

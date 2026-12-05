@@ -918,6 +918,112 @@ static void test_subpixel(void) {
           twice, missed, stray);
 }
 
+/* What a backend other than software is told: whole transformed primitives
+ * with their transform, a state id that changes with the state, the end of
+ * each list, the buffer shown, and CPU access to VRAM (the GE's own reads and
+ * writes, inside a list, are not reported). */
+static struct {
+    int draws, finishes, presents, counts[8], behind[8];
+    uint32_t ids[8], present_addr, vram_addr, vram_size;
+    int vram_reads, vram_writes, has_xf[8];
+    float pos0[3], proj10;
+} g_rec;
+
+static int rec_init(int w, int h) { (void)w; (void)h; return 0; }
+static void rec_noop(void) { }
+static void rec_target(uint32_t a, uint32_t s, int f) { (void)a; (void)s; (void)f; }
+static void rec_draw(int prim, const psp_vertex *v, int n, const psp_draw_state *st) {
+    (void)prim;
+    const int i = g_rec.draws++ & 7;
+    g_rec.ids[i] = st->id;
+    g_rec.counts[i] = n;
+    g_rec.has_xf[i] = st->xf != NULL;
+    g_rec.behind[i] = 0;
+    for (int k = 0; k < n; k++) g_rec.behind[i] += v[k].behind;
+    if (st->xf) { memcpy(g_rec.pos0, v[0].pos, sizeof g_rec.pos0); g_rec.proj10 = st->xf->proj[10]; }
+}
+/* A matrix word carries the top 24 bits of a float. */
+static float f24_of(float f) { union { float f; uint32_t u; } c; c.f = f; c.u &= 0xFFFFFF00u; return c.f; }
+static void rec_finish(void) { g_rec.finishes++; }
+static void rec_present(uint32_t a, uint32_t s, int f) { (void)s; (void)f; g_rec.presents++; g_rec.present_addr = a; }
+static void rec_vram(uint32_t a, uint32_t n, int write) {
+    g_rec.vram_addr = a; g_rec.vram_size = n;
+    if (write) g_rec.vram_writes++; else g_rec.vram_reads++;
+}
+static const psp_render_backend rec_backend = {
+    "record", rec_init, rec_noop, rec_target, rec_draw, rec_finish, rec_present, rec_vram
+};
+
+static void test_backend_hooks(void) {
+    memset(&g_rec, 0, sizeof g_rec);
+    psp_render_use(&rec_backend);
+
+    /* Same state, same id; a state command in between, a new one. */
+    psp_ge_reset();
+    begin_list();
+    vertex(0, 10, 10, 0xFFFFFFFFu);
+    vertex(1, 20, 20, 0xFFFFFFFFu);
+    vertex(2, 30, 30, 0xFFFFFFFFu);
+    vertex(3, 40, 40, 0xFFFFFFFFu);
+    vertex(4, 50, 50, 0xFFFFFFFFu);
+    vertex(5, 60, 60, 0xFFFFFFFFu);
+    cmd(0x04, (6u << 16) | 2);
+    cmd(0x04, (6u << 16) | 2);                     /* continues from vertex 2 */
+    cmd(0x21, 1);                                  /* ABE */
+    cmd(0x04, (6u << 16) | 2);
+    end_list();
+    CHECK(g_rec.draws == 3, "three sprites, got %d draws", g_rec.draws);
+    CHECK(g_rec.ids[0] == g_rec.ids[1] && g_rec.ids[2] != g_rec.ids[1], "state ids %u %u %u",
+          g_rec.ids[0], g_rec.ids[1], g_rec.ids[2]);
+    CHECK(!g_rec.has_xf[0], "through mode has no transform");
+    CHECK(g_rec.finishes >= 1, "finish after the list");
+
+    /* A transformed triangle with a vertex behind the eye arrives whole,
+     * with its model-space positions and the transform. */
+    psp_ge_reset();
+    memset(&g_rec, 0, sizeof g_rec);
+    g_pc = 0;
+    cmd(0x10, (VERTS >> 8) & 0xFF0000);
+    cmd(0x9C, FB & 0xFFFFFF);
+    cmd(0x9D, ((FB >> 8) & 0xFF0000) | 480);
+    cmd(0x12, (7u << 2) | (3u << 7));
+    cmd(0x01, VERTS & 0xFFFFFF);
+    fcmd(0x42, 240.0f);  fcmd(0x43, -136.0f);
+    fcmd(0x45, 2048.0f); fcmd(0x46, 2048.0f);
+    cmd(0x4C, (2048 - 240) << 4);
+    cmd(0x4D, (2048 - 136) << 4);
+    cmd(0x3E, 0);
+    const float proj[16] = { 1, 0, 0, 0,  0, 1, 0, 0,  0, 0, -101.0f / 99, -1,  0, 0, -200.0f / 99, 0 };
+    for (int k = 0; k < 16; k++) fcmd(0x3F, proj[k]);
+    const float tri[3][3] = { { -1, -1, -2 }, { 1, -1, -2 }, { 0, -1, 2 } };
+    for (int i = 0; i < 3; i++) {
+        const uint32_t a = VERTS + (uint32_t)i * 16;
+        psp_write32(a, 0xFFFFFFFFu);
+        for (int k = 0; k < 3; k++) psp_write32(a + 4 + (uint32_t)k * 4, fbits(tri[i][k]));
+    }
+    cmd(0x04, (3u << 16) | 3);
+    end_list();
+    CHECK(g_rec.draws == 1 && g_rec.counts[0] == 3 && g_rec.behind[0] == 1,
+          "whole triangle: %d draws, %d vertices, %d behind", g_rec.draws, g_rec.counts[0], g_rec.behind[0]);
+    CHECK(g_rec.has_xf[0] && g_rec.proj10 == f24_of(-101.0f / 99), "the transform comes along");
+    CHECK(g_rec.pos0[0] == -1 && g_rec.pos0[1] == -1 && g_rec.pos0[2] == -2, "model position %g %g %g",
+          g_rec.pos0[0], g_rec.pos0[1], g_rec.pos0[2]);
+
+    /* sceDisplaySetFrameBuf presents; the CPU reading and writing VRAM is
+     * reported, the GE's own drawing is not. */
+    call(0x289D82FE, 0x04088000u, 512, 3, 1);
+    CHECK(g_rec.presents == 1 && g_rec.present_addr == 0x04088000u, "present: %d at %08X",
+          g_rec.presents, g_rec.present_addr);
+    (void)psp_read32(FB + 64);
+    CHECK(g_rec.vram_reads == 1 && g_rec.vram_addr == FB + 64 && g_rec.vram_size == 4,
+          "VRAM read: %d at %08X size %u", g_rec.vram_reads, g_rec.vram_addr, g_rec.vram_size);
+    psp_write16(FB + 66, 0);
+    CHECK(g_rec.vram_writes == 1 && g_rec.vram_size == 2, "VRAM write: %d size %u",
+          g_rec.vram_writes, g_rec.vram_size);
+    psp_render_use(NULL);
+    CHECK(strcmp(psp_render_current()->name, "software") == 0, "NULL goes back to software");
+}
+
 /* A PRIM leaves the vertex pointer after what it used, so a second PRIM with
  * no VADDR continues from there; with an index type, vertices come through
  * the index list instead and IADDR advances. */
@@ -1011,6 +1117,7 @@ int main(void) {
     test_depth();
     test_samples_at_pixel_centres();
     test_subpixel();
+    test_backend_hooks();
     test_vertex_flow();
     test_lighting();
     test_backend_selection();

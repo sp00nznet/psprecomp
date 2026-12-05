@@ -100,6 +100,7 @@ static void hle_SetFrameBuf(void) {
     g_fb_format = psp_arg(2);
     if (!g_fb_width) g_fb_width = 512;
     psp_ge_vram_flip(g_fb_addr, g_fb_width, g_fb_format);
+    psp_render_current()->present(g_fb_addr, g_fb_width, (int)g_fb_format);
     psp_ret(SCE_KERNEL_ERROR_OK);
 }
 

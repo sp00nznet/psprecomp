@@ -54,16 +54,22 @@ typedef struct {
     /* Framebuffer target changed (GE_FBP/GE_FBW). */
     void (*set_target)(uint32_t addr, uint32_t stride, int fmt);
 
-    /* One assembled primitive, in screen space. Vertices carry position,
-     * colour and texture coordinates in texels; `st` carries the texture,
-     * CLUT, texture function, alpha test, blend, clear and scissor state. */
+    /* One assembled primitive, in screen space. Vertices carry a 12.4
+     * position, colour and texture coordinates in texels, and for transformed
+     * primitives their clip-space and model-space positions; `st` carries the
+     * texture, CLUT, texture function, alpha test, blend, clear and scissor
+     * state, the transform (`st->xf`, NULL in through mode) and a state id. */
     void (*draw)(int prim, const psp_vertex *v, int count, const psp_draw_state *st);
 
-    /* End of a display list; a good point to flush batched work. */
+    /* The interpreter ran out of commands; a good point to flush batched work. */
     void (*finish)(void);
 
-    /* Present whatever has accumulated (sceDisplaySetFrameBuf). */
-    void (*present)(void);
+    /* sceDisplaySetFrameBuf: the buffer now shown. */
+    void (*present)(uint32_t addr, uint32_t stride, int fmt);
+
+    /* CPU access to VRAM outside the GE, before a read and after a write.
+     * May be NULL. */
+    void (*vram_access)(uint32_t addr, uint32_t size, int write);
 } psp_render_backend;
 ```
 
@@ -72,6 +78,26 @@ purpose. Vertex format decoding — the stride arithmetic, the component
 alignment, through-mode vs transformed — is fiddly and is exactly the part that
 must not be duplicated per backend. Get it wrong once, centrally, and every
 backend is wrong the same way, which is at least diagnosable.
+
+What a backend other than software relies on:
+
+- **Whole primitives.** Transformed triangles arrive unclipped, vertices behind
+  the eye included and flagged. The software backend cuts them at the near
+  plane itself; a GPU clips in hardware. Each vertex keeps its model-space
+  position and `st->xf` the world, view and projection matrices and the
+  viewport, so a primitive can be drawn again through another view (frame
+  interpolation). `psp_project()` is the one place that rounds clip space to
+  the GE's 12.4 screen position.
+- **State id.** `st->id` changes whenever the draw state differs from the
+  previous primitive's (a CLOAD always counts), so equal ids can share a batch
+  and a cached pipeline. Matrices are not part of it.
+- **VRAM coherence.** Guest reads and writes of VRAM through `psp_read*` and
+  `psp_write*` reach `vram_access`; the GE's own accesses during a list do not.
+  Host code that writes VRAM through `psp_mem_ptr` calls
+  `psp_render_vram_access()` itself. Not yet covered: the interpreter reading a
+  CLUT or texture from VRAM that a GPU backend has drawn into.
+- **Installing one.** `psp_render_use(&backend)` makes a host's backend active;
+  `psp_render_select(name)` picks a built-in one.
 
 ## Backends
 

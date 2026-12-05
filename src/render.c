@@ -84,6 +84,28 @@ static uint32_t color_pack(uint32_t c, int fmt) {
     }
 }
 
+/* ---- the transform's last step -------------------------------------------- */
+
+/* A screen position in 1/16 pixels, held within +-2^29 (2^25 pixels): a
+ * vertex just in front of the eye projects billions of pixels away, and a
+ * float out of int's range has no defined conversion. The rasterizer's edge
+ * products stay within 64 bits at this bound. */
+int psp_to_subpixel(float f) {
+    const float lim = (float)(1 << 29);
+    return f != f ? 0 : (int)floorf(f < -lim ? -lim : (f > lim ? lim : f));
+}
+
+/* The GE rounds to the subpixel up from 0.625, as PPSSPP's ClipToScreen
+ * (x * 16 + 0.375, offset in 12.4), with its order of float operations. */
+int psp_project(const psp_xform *xf, const float c[4], psp_vertex *out) {
+    if (c[3] <= 0) return 0;
+    out->x = psp_to_subpixel((c[0] * xf->xscale / c[3] + xf->xpos) * 16.0f + 0.375f - xf->offx * 16.0f);
+    out->y = psp_to_subpixel((c[1] * xf->yscale / c[3] + xf->ypos) * 16.0f + 0.375f - xf->offy * 16.0f);
+    out->z = c[2] / c[3] * xf->zscale + xf->zpos;
+    out->w = c[3];
+    return 1;
+}
+
 /* ---- textures ------------------------------------------------------------ */
 
 static const int TEX_BPP[11] = { 16, 16, 16, 32, 4, 8, 16, 32, 4, 8, 8 };
@@ -571,7 +593,55 @@ static void sw_sprite(const psp_vertex *a, const psp_vertex *b, const psp_draw_s
                      a->v + (float)(y * SUB + SUB / 2 - a->y) / SUB * dv, b->z, linear);
 }
 
+static uint32_t lerp_rgba(uint32_t a, uint32_t b, float t) {
+    uint32_t r = 0;
+    for (int s = 0; s < 32; s += 8) {
+        const float ca = (float)((a >> s) & 0xFF), cb = (float)((b >> s) & 0xFF);
+        r |= (uint32_t)(int)(ca + (cb - ca) * t + 0.5f) << s;
+    }
+    return r;
+}
+
+/* Triangles with a vertex behind the eye, cut at the near plane (z >= -w in
+ * clip space) the way the GE does, and the part in front drawn. Dropped whole,
+ * a wall or floor beside a first-person camera left black blocks at the screen
+ * edge. Attributes interpolate linearly in clip space, which is exact there. */
+static void sw_clipped(int prim, const psp_vertex *v, int n, const psp_draw_state *st) {
+    if (!st->xf) return;                    /* through mode has no "behind" */
+    const int step = prim == PSP_PRIM_TRIANGLES ? 3 : 1;
+    for (int i = 0; i + 2 < n; i += step) {
+        const int k[3] = { prim == PSP_PRIM_TRIANGLE_FAN ? 0 : i, i + 1, i + 2 };
+        psp_vertex out[4];
+        int m = 0, ok = 1;
+        for (int e = 0; e < 3; e++) {
+            const psp_vertex *a = &v[k[e]], *b = &v[k[(e + 1) % 3]];
+            const float da = a->clip[2] + a->clip[3], db = b->clip[2] + b->clip[3];
+            if (da >= 0) { out[m] = *a; ok &= !a->behind; m++; }
+            if ((da >= 0) != (db >= 0)) {
+                const float t = da / (da - db);
+                out[m] = *a;
+                for (int r = 0; r < 4; r++) out[m].clip[r] = a->clip[r] + (b->clip[r] - a->clip[r]) * t;
+                for (int r = 0; r < 3; r++) out[m].pos[r] = a->pos[r] + (b->pos[r] - a->pos[r]) * t;
+                out[m].u = a->u + (b->u - a->u) * t;
+                out[m].v = a->v + (b->v - a->v) * t;
+                out[m].rgba = lerp_rgba(a->rgba, b->rgba, t);
+                out[m].behind = !psp_project(st->xf, out[m].clip, &out[m]);
+                ok &= !out[m].behind;
+                m++;
+            }
+        }
+        if (m < 3 || !ok) continue;
+        if (!st->gouraud)                   /* flat: the original last vertex's colour */
+            for (int j = 0; j < m; j++) out[j].rgba = v[k[2]].rgba;
+        sw_tri(&out[0], &out[1], &out[2], st);
+        if (m == 4) sw_tri(&out[0], &out[2], &out[3], st);
+    }
+}
+
 static void sw_draw(int prim, const psp_vertex *v, int count, const psp_draw_state *st) {
+    if (prim >= PSP_PRIM_TRIANGLES && prim <= PSP_PRIM_TRIANGLE_FAN)
+        for (int i = 0; i < count; i++)
+            if (v[i].behind) { sw_clipped(prim, v, count, st); return; }
     switch (prim) {
     case PSP_PRIM_SPRITES:
         for (int i = 0; i + 1 < count; i += 2) sw_sprite(&v[i], &v[i + 1], st);
@@ -603,9 +673,12 @@ static void sw_draw(int prim, const psp_vertex *v, int count, const psp_draw_sta
 }
 
 static void sw_noop(void) { }
+static void sw_present(uint32_t addr, uint32_t stride, int fmt) { (void)addr; (void)stride; (void)fmt; }
 
+/* The software backend draws into guest VRAM itself, so it needs neither
+ * vram_access nor any work at present. */
 const psp_render_backend psp_render_software = {
-    "software", sw_init, sw_shutdown, sw_target, sw_draw, sw_noop, sw_noop
+    "software", sw_init, sw_shutdown, sw_target, sw_draw, sw_noop, sw_present, NULL
 };
 
 /* ---- null backend -------------------------------------------------------- */
@@ -620,9 +693,10 @@ static void null_draw(int p, const psp_vertex *v, int n, const psp_draw_state *s
     (void)p; (void)v; (void)n; (void)st;
 }
 static void null_noop(void) { }
+static void null_present(uint32_t a, uint32_t s, int f) { (void)a; (void)s; (void)f; }
 
 const psp_render_backend psp_render_null = {
-    "null", null_init, null_noop, null_target, null_draw, null_noop, null_noop
+    "null", null_init, null_noop, null_target, null_draw, null_noop, null_present, NULL
 };
 
 /* ---- selection ----------------------------------------------------------- */
@@ -630,6 +704,12 @@ const psp_render_backend psp_render_null = {
 static const psp_render_backend *g_backend = &psp_render_software;
 
 const psp_render_backend *psp_render_current(void) { return g_backend; }
+
+void psp_render_use(const psp_render_backend *b) { g_backend = b ? b : &psp_render_software; }
+
+void psp_render_vram_access(uint32_t addr, uint32_t size, int write) {
+    if (g_backend->vram_access) g_backend->vram_access(addr, size, write);
+}
 
 int psp_render_select(const char *name) {
     static const psp_render_backend *const all[] = {
