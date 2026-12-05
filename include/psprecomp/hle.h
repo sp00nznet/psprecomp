@@ -149,6 +149,7 @@ void psp_ge_init(void);
 void psp_ge_register(void);
 void psp_ge_reset(void);
 void psp_ge_dump_stats(FILE *out);
+void psp_ge_vram_flip(uint32_t addr, uint32_t width, uint32_t fmt);   /* PSPRECOMP_VRAM_LOG */
 uint64_t psp_ge_command_count(void);
 uint64_t psp_ge_vertex_count(void);
 uint64_t psp_ge_pixels(void);

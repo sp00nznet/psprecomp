@@ -602,7 +602,84 @@ static int trace_frame(void) {
     return f >= 0 && (long)psp_display_vblanks() == f;
 }
 
+/* PSPRECOMP_VRAM_LOG=1 logs how a game uses VRAM, each distinct use once with
+ * the vblank it first appeared at: the framebuffers it draws into, textures
+ * and CLUTs it reads from VRAM (render to texture), its depth buffers, the
+ * buffers it displays, and, per flip, CPU reads and writes of VRAM when their
+ * pattern changes. This is what a GPU backend has to keep coherent. */
+static int vram_log(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("PSPRECOMP_VRAM_LOG"); on = e && *e && *e != '0'; }
+    return on;
+}
+
+static uint64_t g_flips;   /* sceDisplaySetFrameBuf calls: games that pace by event
+                             flags rarely call a vblank wait, so this is the clock */
+
+/* Prints `what` unless `key` was seen before. shortcut: a full table stops
+ * logging new keys, enough for one game's handful of buffers. */
+static void vram_note(uint64_t key, const char *what) {
+    static uint64_t seen[4096];
+    static int n;
+    for (int i = 0; i < n; i++) if (seen[i] == key) return;
+    if (n == (int)(sizeof seen / sizeof *seen)) return;
+    seen[n++] = key;
+    fprintf(stderr, "vram: flip %llu %s\n", (unsigned long long)g_flips, what);
+}
+
+static int in_vram(uint32_t a) { return ((a & PSP_ADDR_MASK) - PSP_VRAM_BASE) < PSP_VRAM_SIZE; }
+static uint32_t voff(uint32_t a) { return (a & PSP_ADDR_MASK) - PSP_VRAM_BASE; }
+
+static uint32_t fb_vram(void);
+
+static void vram_note_draw(void) {
+    char s[160];
+    const uint32_t fb = voff(fb_vram());
+    snprintf(s, sizeof s, "target 0x%06X fmt %u bw %u", fb, g_psm, g_ge.fbw);
+    vram_note(((uint64_t)'T' << 56) | ((uint64_t)fb << 24) | ((uint64_t)g_psm << 20) | g_ge.fbw, s);
+    if ((g_ds.ztest || g_ds.zwrite) && g_ds.zaddr) {
+        snprintf(s, sizeof s, "depth 0x%06X bw %d (target 0x%06X)", voff(g_ds.zaddr), g_ds.zbw, fb);
+        vram_note(((uint64_t)'Z' << 56) | ((uint64_t)voff(g_ds.zaddr) << 24) | (uint64_t)g_ds.zbw, s);
+    }
+    if (g_ds.tex_enable && in_vram(g_ds.tex_addr)) {
+        const uint32_t t = voff(g_ds.tex_addr);
+        snprintf(s, sizeof s, "texture from VRAM 0x%06X fmt %d %dx%d bw %d into 0x%06X%s", t,
+                 g_ds.tex_fmt, g_ds.tex_w, g_ds.tex_h, g_ds.tex_bw, fb,
+                 g_ds.zaddr && t == voff(g_ds.zaddr) ? " (the depth buffer)" : "");
+        vram_note(((uint64_t)'X' << 56) | ((uint64_t)t << 32) | ((uint64_t)fb << 8) | (uint64_t)g_ds.tex_fmt, s);
+    }
+}
+
+/* Called at sceDisplaySetFrameBuf: the buffer shown, and the CPU's VRAM
+ * traffic since the last flip. */
+void psp_ge_vram_flip(uint32_t addr, uint32_t width, uint32_t fmt) {
+    if (!vram_log()) return;
+    g_flips++;
+    char s[160];
+    /* Does every flip follow new drawing, or are some flips of an unchanged
+     * buffer? A game rendering at 60 with logic at 30 draws before each. */
+    static uint64_t last_prims;
+    uint64_t prims = 0;
+    for (int i = 0; i < 8; i++) prims += g_ge.prims[i];
+    snprintf(s, sizeof s, "flips %s GE drawing", prims != last_prims ? "after" : "without");
+    vram_note(((uint64_t)'F' << 56) | (prims != last_prims), s);
+    last_prims = prims;
+    snprintf(s, sizeof s, "display 0x%06X fmt %u bw %u", voff(addr), fmt, width);
+    vram_note(((uint64_t)'D' << 56) | ((uint64_t)voff(addr) << 24) | ((uint64_t)fmt << 20) | width, s);
+    psp_vram_traffic *m = &psp_mem_vram;
+    if (m->reads || m->writes) {
+        snprintf(s, sizeof s, "cpu reads %llu pages %08X fn %08X, writes %llu pages %08X fn %08X",
+                 (unsigned long long)m->reads, m->rpages, m->rfn,
+                 (unsigned long long)m->writes, m->wpages, m->wfn);
+        vram_note(((uint64_t)'C' << 56) | ((uint64_t)m->rpages << 24) ^ m->wpages ^
+                  ((uint64_t)m->rfn << 1) ^ ((uint64_t)m->wfn << 9), s);
+    }
+    m->reads = m->writes = 0;
+    m->rpages = m->wpages = 0;
+}
+
 static void draw_prim(uint32_t type, uint32_t count) {
+    if (vram_log()) vram_note_draw();
     if (trace_frame())
         fprintf(stderr, "GE prim %u x%u vtype %06X vaddr %08X tex %d fmt %d %dx%d bw %d at %08X sw %d func %d clut fmt %d blend %d atest %d clear %d z %d/%d/%d\n",
                 type, count, g_ge.vtype, g_ge.vaddr, g_ds.tex_enable, g_ds.tex_fmt, g_ds.tex_w, g_ds.tex_h,
@@ -665,7 +742,16 @@ static uint32_t fb_vram(void) { return PSP_VRAM_BASE | (g_ge.fbp & (PSP_VRAM_SIZ
  * The budget is not paranoia: a list whose JUMP forms a cycle is a normal
  * intermediate state while the CPU is still writing, and without a bound a
  * malformed or partially-written list hangs the host with no diagnostic. */
+static void walk_list(ge_queue *q);
+
+/* The GE's own VRAM traffic (framebuffer, depth, textures) is not the CPU's. */
 static void run_list(ge_queue *q) {
+    psp_mem_vram_quiet(+1);
+    walk_list(q);
+    psp_mem_vram_quiet(-1);
+}
+
+static void walk_list(ge_queue *q) {
     uint64_t budget = 1u << 22;
 
     g_ge.lists++;
@@ -846,6 +932,11 @@ static void run_list(ge_queue *q) {
             uint32_t n = (arg & 0x3F) * 32u;
             if (n > sizeof g_clut) n = sizeof g_clut;
             for (uint32_t i = 0; i < n; i++) g_clut[i] = psp_read8(g_cbp + i);
+            if (vram_log() && in_vram(g_cbp)) {
+                char s[80];
+                snprintf(s, sizeof s, "clut from VRAM 0x%06X, %u bytes", voff(g_cbp), n);
+                vram_note(((uint64_t)'L' << 56) | ((uint64_t)voff(g_cbp) << 16) | n, s);
+            }
             break;
         }
         case GE_CMODE:
