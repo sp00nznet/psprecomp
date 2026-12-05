@@ -392,6 +392,19 @@ static void test_lines_and_points(void) {
           "a far line runs from its start to the screen edge");
     CHECK(pixel(0, 0) == 0xFFFFFFFFu && pixel(271, 271) == 0xFFFFFFFFu && pixel(1, 0) == EMPTY,
           "a far diagonal crosses the screen on x = y");
+
+    /* A triangle with corners past int's range: the right half above x = y
+     * fills, and nothing wraps or overflows into the other half. */
+    psp_ge_reset();
+    clear_fb();
+    begin_list();
+    cmd(0x12, VTYPE_3D | (1u << 23));
+    fvertex(0, -3e9f, -3e9f, 0, 0); fvertex(1, 3e9f, 3e9f, 0, 0); fvertex(2, 3e9f, -3e9f, 0, 0);
+    cmd(0x04, (3u << 16) | 3);
+    end_list();
+    CHECK(pixel(100, 50) == 0xFFFFFFFFu && pixel(479, 0) == 0xFFFFFFFFu && pixel(479, 271) == 0xFFFFFFFFu,
+          "a far triangle fills its side of x = y");
+    CHECK(pixel(50, 100) == EMPTY && pixel(0, 271) == EMPTY, "and not the other side");
 }
 
 static void test_triangle_strip(void) {

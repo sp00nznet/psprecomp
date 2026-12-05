@@ -396,15 +396,16 @@ static void fragment(const psp_draw_state *st, int x, int y, uint32_t c, float u
     g_pixels++;
 }
 
-/* 64-bit: a vertex projected far off screen overflows a 32-bit product. */
+/* 64-bit: a vertex projected far off screen overflows a 32-bit product. ge.c
+ * keeps positions within +-2^28, so these products stay below 2^60. */
 static int64_t edge(const psp_vertex *p, const psp_vertex *q, int x, int y) {
-    return (int64_t)(q->x - p->x) * (y - p->y) - (int64_t)(q->y - p->y) * (x - p->x);
+    return ((int64_t)q->x - p->x) * ((int64_t)y - p->y) - ((int64_t)q->y - p->y) * ((int64_t)x - p->x);
 }
 
 /* Twice edge() at the centre of pixel (x, y). */
 static int64_t edge2(const psp_vertex *p, const psp_vertex *q, int x, int y) {
-    return (int64_t)(q->x - p->x) * (2 * (int64_t)(y - p->y) + 1) -
-           (int64_t)(q->y - p->y) * (2 * (int64_t)(x - p->x) + 1);
+    return ((int64_t)q->x - p->x) * (2 * ((int64_t)y - p->y) + 1) -
+           ((int64_t)q->y - p->y) * (2 * ((int64_t)x - p->x) + 1);
 }
 
 /* Barycentric fill with integer edge functions, so a shared edge belongs to

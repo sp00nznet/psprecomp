@@ -207,11 +207,20 @@ static void to_clip(const float p[3], float c[4]) {
         c[r] = P[r] * v[0] + P[4 + r] * v[1] + P[8 + r] * v[2] + P[12 + r];
 }
 
+/* A screen position in whole pixels, held within +-2^28: a vertex just in
+ * front of the eye projects billions of pixels away, and a float out of int's
+ * range has no defined conversion. The renderer's edge products stay within
+ * 64 bits at this bound, and a float holds no finer position out there. */
+static int to_px(float f) {
+    const float lim = (float)(1 << 28);
+    return f != f ? 0 : (int)floorf(f < -lim ? -lim : (f > lim ? lim : f));
+}
+
 /* Clip space to screen pixels. Returns 0 for a point behind the eye. */
 static int project(const float c[4], psp_vertex *out) {
     if (c[3] <= 0) return 0;
-    out->x = (int)floorf(c[0] / c[3] * g_xf.xscale + g_xf.xpos - g_xf.offx);
-    out->y = (int)floorf(c[1] / c[3] * g_xf.yscale + g_xf.ypos - g_xf.offy);
+    out->x = to_px(c[0] / c[3] * g_xf.xscale + g_xf.xpos - g_xf.offx);
+    out->y = to_px(c[1] / c[3] * g_xf.yscale + g_xf.ypos - g_xf.offy);
     out->z = c[2] / c[3] * g_xf.zscale + g_xf.zpos;
     out->w = c[3];
     return 1;
@@ -518,8 +527,8 @@ static int read_vertex(uint32_t addr, uint32_t vtype, int tex_off, int col_off,
     out->w = 0;
     if (through) {
         /* Through mode's depth is an unsigned 16-bit value. */
-        out->x = (int)pos[0];
-        out->y = (int)pos[1];
+        out->x = to_px(truncf(pos[0]));
+        out->y = to_px(truncf(pos[1]));
         out->z = VT_POS(vtype) == 2 ? (float)psp_read16(addr + (uint32_t)pos_off + 4) : pos[2];
         return 1;
     }
