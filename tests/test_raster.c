@@ -857,6 +857,67 @@ static void test_samples_at_pixel_centres(void) {
     CHECK(bad == 0, "every row samples its own texel row: %d wrong, first in row %d", bad, first);
 }
 
+/* One float-position, 8888-colour through-mode vertex: 16 bytes. */
+#define VTYPE_2DF ((7u << 2) | (3u << 7) | (1u << 23))
+static void subvertex(int idx, float x, float y, uint32_t rgba) {
+    const uint32_t a = VERTS + (uint32_t)idx * 16;
+    union { float f; uint32_t u; } cx = { x }, cy = { y };
+    psp_write32(a, rgba);
+    psp_write32(a + 4, cx.u);
+    psp_write32(a + 8, cy.u);
+    psp_write32(a + 12, 0);
+}
+
+/* Positions are 12.4, sampled 7/16 into each pixel (PPSSPP's rules). */
+static void test_subpixel(void) {
+    /* A sprite draws the pixels whose centre (x + 0.5) lies within its
+     * corners, both included: 10.5 .. 20.5 covers pixels 10 to 20. */
+    psp_ge_reset();
+    clear_fb();
+    begin_list();
+    cmd(0x12, VTYPE_2DF);
+    subvertex(0, 10.5f, 5.0f, 0xFF0000FFu);
+    subvertex(1, 20.5f, 8.0f, 0xFF0000FFu);
+    cmd(0x04, (6u << 16) | 2);
+    end_list();
+    CHECK(pixel(10, 6) == 0xFF0000FFu && pixel(20, 6) == 0xFF0000FFu, "half-pixel sprite ends: %08X %08X",
+          pixel(10, 6), pixel(20, 6));
+    CHECK(pixel(9, 6) == EMPTY && pixel(21, 6) == EMPTY, "half-pixel sprite outside: %08X %08X",
+          pixel(9, 6), pixel(21, 6));
+
+    /* Two triangles sharing a diagonal, corners off the pixel grid, added
+     * together: a pixel drawn twice turns yellow, one missed stays black. The
+     * corners land on 10.25, 50.875, 10.6875 and 40.1875 (16ths, truncated),
+     * so sample points x + 7/16 cover columns 10-50 and rows 11-39 exactly. */
+    psp_ge_reset();
+    clear_fb();
+    begin_list();
+    cmd(0x12, VTYPE_2DF);
+    cmd(0x21, 1);                                  /* ABE */
+    cmd(0xDF, 10u | (10u << 4));                   /* ALPHA: SFIX + DFIX */
+    cmd(0xE0, 0xFFFFFF);
+    cmd(0xE1, 0xFFFFFF);
+    subvertex(0, 10.3f, 10.7f, 0xFF0000FFu);
+    subvertex(1, 50.9f, 10.7f, 0xFF0000FFu);
+    subvertex(2, 50.9f, 40.2f, 0xFF0000FFu);
+    subvertex(3, 10.3f, 10.7f, 0xFF00FF00u);
+    subvertex(4, 50.9f, 40.2f, 0xFF00FF00u);
+    subvertex(5, 10.3f, 40.2f, 0xFF00FF00u);
+    cmd(0x04, (3u << 16) | 6);
+    end_list();
+    int twice = 0, missed = 0, stray = 0;
+    for (int y = 5; y < 46; y++)
+        for (int x = 5; x < 56; x++) {
+            const uint32_t p = pixel(x, y);
+            const int in = x >= 10 && x <= 50 && y >= 11 && y <= 39;
+            if (p == 0xFF00FFFFu) twice++;
+            else if (in && p == EMPTY) missed++;
+            else if (!in && p != EMPTY) stray++;
+        }
+    CHECK(!twice && !missed && !stray, "shared subpixel edge: %d drawn twice, %d missed, %d outside",
+          twice, missed, stray);
+}
+
 /* A PRIM leaves the vertex pointer after what it used, so a second PRIM with
  * no VADDR continues from there; with an index type, vertices come through
  * the index list instead and IADDR advances. */
@@ -949,6 +1010,7 @@ int main(void) {
     test_dxt1();
     test_depth();
     test_samples_at_pixel_centres();
+    test_subpixel();
     test_vertex_flow();
     test_lighting();
     test_backend_selection();

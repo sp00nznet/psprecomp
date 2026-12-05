@@ -19,7 +19,8 @@
  * coordinates in texels (through mode addresses texels directly). Colours
  * here and below are 0xAABBGGRR, the GE's own byte order. */
 typedef struct {
-    int      x, y;
+    int      x, y;           /* 12.4 fixed point (1/16 pixel), as the GE
+                                rasterizes: pixel = x / 16 */
     float    z;              /* depth, 0..65535 */
     uint32_t rgba;
     float    u, v;

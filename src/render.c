@@ -11,7 +11,8 @@
  * Per pixel, in order: clear mode short-circuits everything; otherwise vertex
  * colour, texture function, alpha test, depth test, blend, write. Stencil,
  * fog, dithering, colour test and logic ops are not implemented. Vertex
- * positions are whole pixels (no subpixel precision).
+ * positions are 12.4 fixed point, rasterized with PPSSPP's sample points and
+ * edge rules.
  */
 
 #include "psprecomp/render.h"
@@ -396,16 +397,26 @@ static void fragment(const psp_draw_state *st, int x, int y, uint32_t c, float u
     g_pixels++;
 }
 
+/* Positions are 12.4 (render.h). A pixel's sample point is 7/16 into it, as
+ * PPSSPP's TriangleEdge::Start (centerOff = SCREEN_SCALE_FACTOR / 2 - 1). */
+#define SUB 16
+#define SAMPLE 7
+
+/* Floor of v / 16 for negative v too. */
+static int px_floor(int v) { return v >= 0 ? v / SUB : -((SUB - 1 - v) / SUB); }
+
 /* 64-bit: a vertex projected far off screen overflows a 32-bit product. ge.c
- * keeps positions within +-2^28, so these products stay below 2^60. */
-static int64_t edge(const psp_vertex *p, const psp_vertex *q, int x, int y) {
-    return ((int64_t)q->x - p->x) * ((int64_t)y - p->y) - ((int64_t)q->y - p->y) * ((int64_t)x - p->x);
+ * keeps positions within +-2^29, so these products stay below 2^61. */
+static int64_t edge(const psp_vertex *p, const psp_vertex *q, int64_t x, int64_t y) {
+    return ((int64_t)q->x - p->x) * (y - p->y) - ((int64_t)q->y - p->y) * (x - p->x);
 }
 
-/* Twice edge() at the centre of pixel (x, y). */
-static int64_t edge2(const psp_vertex *p, const psp_vertex *q, int x, int y) {
-    return ((int64_t)q->x - p->x) * (2 * ((int64_t)y - p->y) + 1) -
-           ((int64_t)q->y - p->y) * (2 * ((int64_t)x - p->x) + 1);
+/* PPSSPP's IsRightSideOrFlatBottomLine: seen from r, the edge p-q is a right
+ * side or a flat bottom. A sample point exactly on such an edge is left to the
+ * neighbouring triangle, so a shared edge is drawn once. */
+static int right_or_bottom(const psp_vertex *r, const psp_vertex *p, const psp_vertex *q) {
+    if (p->y == q->y) return r->y < p->y;
+    return r->x < p->x + ((int64_t)q->x - p->x) * ((int64_t)r->y - p->y) / ((int64_t)q->y - p->y);
 }
 
 /* Barycentric fill with integer edge functions, so a shared edge belongs to
@@ -421,6 +432,8 @@ static void sw_tri(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c
     int maxy = a->y > b->y ? (a->y > c->y ? a->y : c->y) : (b->y > c->y ? b->y : c->y);
 
     if (a->behind || b->behind || c->behind) return;   /* ge.c cuts these at the near plane first */
+    minx = px_floor(minx); maxx = px_floor(maxx);
+    miny = px_floor(miny); maxy = px_floor(maxy);
     if (minx < 0) minx = 0;
     if (miny < 0) miny = 0;
     if (maxx > 479) maxx = 479;
@@ -430,22 +443,20 @@ static void sw_tri(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c
     if (area == 0) return;
     const uint32_t flat = c->rgba;   /* the last vertex as given, before the swap */
     if (area < 0) { const psp_vertex *t = b; b = c; c = t; area = -area; }   /* one winding */
-    const float inv = 1.0f / (float)(2 * area);
-    /* Coverage and attributes are both taken at the pixel centre, as the GE
-     * does: edge functions in doubled coordinates keep it integer. A centre
-     * exactly on an edge goes to the triangle for which it is a top or left
-     * edge, so quads and screen tiles that share an edge draw it once -- drawn
-     * twice, a blended fade showed a line along every seam. Sampled at the
-     * corner instead, WTF's LED panels (dots on every other texel row) lost
-     * whole rows of dots. */
-    const int t0 = (b->y == a->y && b->x > a->x) || b->y < a->y;
-    const int t1 = (c->y == b->y && c->x > b->x) || c->y < b->y;
-    const int t2 = (a->y == c->y && a->x > c->x) || a->y < c->y;
-    /* du/dx and dv/dy of the triangle's texture plane, taken as affine. */
-    const float bx = (float)(b->x - a->x), by = (float)(b->y - a->y);
-    const float cx = (float)(c->x - a->x), cy = (float)(c->y - a->y);
-    const int linear = tex_linear(st, ((b->u - a->u) * cy - (c->u - a->u) * by) / (float)area,
-                                  ((c->v - a->v) * bx - (b->v - a->v) * cx) / (float)area);
+    const float inv = 1.0f / (float)area;
+    /* Coverage and attributes are both taken at the sample point, as the GE
+     * does. Exactly on an edge, a right side or flat bottom leaves the pixel
+     * to its neighbour, so quads and screen tiles that share an edge draw it
+     * once -- drawn twice, a blended fade showed a line along every seam.
+     * Sampled at the corner instead, WTF's LED panels (dots on every other
+     * texel row) lost whole rows of dots. */
+    const int x0 = right_or_bottom(c, a, b), x1 = right_or_bottom(a, b, c), x2 = right_or_bottom(b, c, a);
+    /* du/dx and dv/dy of the triangle's texture plane, taken as affine, in pixels. */
+    const float bx = (float)(b->x - a->x) / SUB, by = (float)(b->y - a->y) / SUB;
+    const float cx = (float)(c->x - a->x) / SUB, cy = (float)(c->y - a->y) / SUB;
+    const float areaf = bx * cy - by * cx;
+    const int linear = tex_linear(st, ((b->u - a->u) * cy - (c->u - a->u) * by) / areaf,
+                                  ((c->v - a->v) * bx - (b->v - a->v) * cx) / areaf);
     /* Transformed vertices of different depths: u/w, v/w and 1/w interpolate
      * on screen, as on the GE, so textures don't bend across a wall. Colour
      * and depth stay screen-linear (the GE doesn't correct them). Through mode
@@ -455,11 +466,13 @@ static void sw_tri(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c
                 qc = persp ? 1.0f / c->w : 1.0f;
 
     for (int y = miny; y <= maxy; y++) {
+        const int64_t sy = (int64_t)y * SUB + SAMPLE;
         for (int x = minx; x <= maxx; x++) {
-            int64_t w0 = edge2(a, b, x, y);   /* weight of c */
-            int64_t w1 = edge2(b, c, x, y);   /* weight of a */
-            int64_t w2 = edge2(c, a, x, y);   /* weight of b */
-            if (w0 < 0 || w1 < 0 || w2 < 0 || (!w0 && !t0) || (!w1 && !t1) || (!w2 && !t2))
+            const int64_t sx = (int64_t)x * SUB + SAMPLE;
+            int64_t w0 = edge(a, b, sx, sy);   /* weight of c */
+            int64_t w1 = edge(b, c, sx, sy);   /* weight of a */
+            int64_t w2 = edge(c, a, sx, sy);   /* weight of b */
+            if (w0 < 0 || w1 < 0 || w2 < 0 || (!w0 && x0) || (!w1 && x1) || (!w2 && x2))
                 continue;
             float la = (float)w1 * inv, lb = (float)w2 * inv, lc = (float)w0 * inv;
             uint32_t col = flat;
@@ -504,19 +517,22 @@ static int line_span(double p0, int64_t d, int64_t steps, int size, double *lo, 
     return *lo < *hi;
 }
 
-/* A line, matching what PPSSPP draws: max(|dx|, |dy|) steps from
- * a, the end pixel left out, so a strip draws each joint once. A line running
- * left or up starts one pixel back, so it covers the same pixels as the line
- * drawn the other way. Flat shading takes the second vertex's colour. */
+/* A line, as PPSSPP's DrawLine draws it, in 12.4: max(|dx|, |dy|) / 16
+ * whole steps from a, the end pixel left out, so a strip draws each joint once.
+ * A line running left or up starts one subpixel back, so it covers the same
+ * pixels as the line drawn the other way. Flat shading takes the second
+ * vertex's colour. */
 static void sw_line(const psp_vertex *a, const psp_vertex *b, const psp_draw_state *st) {
     if (a->behind || b->behind) return;
     /* 64-bit, as in edge(): a vertex projected far off screen overflows int. */
-    const int64_t dx = (int64_t)b->x - a->x, dy = (int64_t)b->y - a->y;
-    const int64_t steps = llabs(dx) > llabs(dy) ? llabs(dx) : llabs(dy);
+    int64_t dx = (int64_t)b->x - a->x, dy = (int64_t)b->y - a->y;
+    const int64_t steps = (llabs(dx) > llabs(dy) ? llabs(dx) : llabs(dy)) / SUB;
     if (!steps) return;
-    const double x0 = dx < 0 ? a->x - 1.0 : a->x, y0 = dy < 0 ? a->y - 1.0 : a->y;
+    if (dx < 0 && dx >= -SUB) dx++;     /* PPSSPP: don't run past a short end */
+    if (dy < 0 && dy >= -SUB) dy++;
+    const double x0 = a->x > b->x ? a->x - 1.0 : a->x, y0 = a->y > b->y ? a->y - 1.0 : a->y;
     double lo = 0, hi = (double)steps;   /* only the steps that can land on screen */
-    if (!line_span(x0, dx, steps, 480, &lo, &hi) || !line_span(y0, dy, steps, 272, &lo, &hi)) return;
+    if (!line_span(x0, dx, steps, 480 * SUB, &lo, &hi) || !line_span(y0, dy, steps, 272 * SUB, &lo, &hi)) return;
     const int linear = tex_linear(st, (b->u - a->u) / (float)steps, (b->v - a->v) / (float)steps);
     for (int64_t i = (int64_t)lo; (double)i < hi; i++) {
         const float t = (float)i / (float)steps;
@@ -527,28 +543,32 @@ static void sw_line(const psp_vertex *a, const psp_vertex *b, const psp_draw_sta
                 col |= (uint32_t)(((a->rgba >> s & 0xFF) * (uint64_t)(steps - i) +
                                    (b->rgba >> s & 0xFF) * (uint64_t)i) / (uint64_t)steps) << s;
         }
-        fragment(st, (int)floor(x0 + (double)dx * (double)i / (double)steps),
-                 (int)floor(y0 + (double)dy * (double)i / (double)steps),
+        fragment(st, (int)floor((x0 + (double)dx * (double)i / (double)steps) / SUB),
+                 (int)floor((y0 + (double)dy * (double)i / (double)steps) / SUB),
                  col, lerp_uv(a->u, b->u, a, b, t), lerp_uv(a->v, b->v, a, b, t),
                  a->z + (b->z - a->z) * t, linear);
     }
 }
 
 /* A sprite is the PSP's 2D primitive: two vertices giving opposite corners of
- * an axis-aligned rectangle, coloured by the second. The far edge is exclusive
- * so adjacent sprites tile without overlapping. Texture coordinates run
- * linearly from one corner to the other, so swapped corners mirror the image. */
+ * an axis-aligned rectangle, coloured by the second. As PPSSPP's
+ * DrawRectangle, a pixel is drawn when its centre (16 * x + 8) lies within
+ * the corners, the far one included, so whole-pixel sprites tile without
+ * overlapping. Texture coordinates run linearly from one corner to the other,
+ * so swapped corners mirror the image. */
 static void sw_sprite(const psp_vertex *a, const psp_vertex *b, const psp_draw_state *st) {
-    int x0 = a->x < b->x ? a->x : b->x, x1 = a->x > b->x ? a->x : b->x;
-    int y0 = a->y < b->y ? a->y : b->y, y1 = a->y > b->y ? a->y : b->y;
-    if (x0 == x1 || y0 == y1) return;
-    const float du = (b->u - a->u) / (float)(b->x - a->x);
-    const float dv = (b->v - a->v) / (float)(b->y - a->y);
+    const int X0 = a->x < b->x ? a->x : b->x, X1 = a->x > b->x ? a->x : b->x;
+    const int Y0 = a->y < b->y ? a->y : b->y, Y1 = a->y > b->y ? a->y : b->y;
+    if (X0 == X1 || Y0 == Y1) return;
+    const int x0 = -px_floor(SUB / 2 - X0), x1 = px_floor(X1 - SUB / 2);   /* ceil, floor of (X - 8) / 16 */
+    const int y0 = -px_floor(SUB / 2 - Y0), y1 = px_floor(Y1 - SUB / 2);
+    const float du = (b->u - a->u) * SUB / (float)(b->x - a->x);
+    const float dv = (b->v - a->v) * SUB / (float)(b->y - a->y);
     const int linear = tex_linear(st, du, dv);
-    for (int y = y0; y < y1; y++)
-        for (int x = x0; x < x1; x++)
-            fragment(st, x, y, b->rgba, a->u + ((float)(x - a->x) + 0.5f) * du,
-                     a->v + ((float)(y - a->y) + 0.5f) * dv, b->z, linear);
+    for (int y = y0; y <= y1; y++)
+        for (int x = x0; x <= x1; x++)
+            fragment(st, x, y, b->rgba, a->u + (float)(x * SUB + SUB / 2 - a->x) / SUB * du,
+                     a->v + (float)(y * SUB + SUB / 2 - a->y) / SUB * dv, b->z, linear);
 }
 
 static void sw_draw(int prim, const psp_vertex *v, int count, const psp_draw_state *st) {
@@ -568,7 +588,8 @@ static void sw_draw(int prim, const psp_vertex *v, int count, const psp_draw_sta
     case PSP_PRIM_POINTS:            /* one pixel, with the vertex's own colour */
         for (int i = 0; i < count; i++)
             if (!v[i].behind)
-                fragment(st, v[i].x, v[i].y, v[i].rgba, v[i].u, v[i].v, v[i].z, tex_linear(st, 0, 0));
+                fragment(st, px_floor(v[i].x), px_floor(v[i].y), v[i].rgba, v[i].u, v[i].v, v[i].z,
+                         tex_linear(st, 0, 0));
         break;
     case PSP_PRIM_LINES:
         for (int i = 0; i + 1 < count; i += 2) sw_line(&v[i], &v[i + 1], st);
