@@ -33,6 +33,11 @@ extern "C" {
 #define PSP_SCRATCH_SIZE    0x00004000u  /* 16 KB */
 #define PSP_VRAM_BASE       0x04000000u
 #define PSP_VRAM_SIZE       0x00200000u  /* 2 MB */
+/* VRAM appears four times over 0x04000000-0x047FFFFF. On the PSP the mirrors at
+ * 0x04200000 and 0x04600000 show depth in the GE's swizzled and linear orders; here
+ * all four are the same bytes, as the software rasterizer writes depth row by row
+ * (the linear view). */
+#define PSP_VRAM_SPAN       0x00800000u
 #define PSP_RAM_BASE        0x08000000u
 #define PSP_RAM_SIZE        0x02000000u  /* 32 MB */
 
@@ -68,6 +73,22 @@ void *psp_mem_ptr(uint32_t addr, uint32_t size);
  * and bump psp_mem_bad_access — a recompiled game that starts faulting here is
  * telling you the analysis missed something, so it is counted, not ignored. */
 extern uint64_t psp_mem_bad_access;
+
+/* CPU traffic to VRAM since the last reset: accesses, and the 64 KB pages
+ * touched (bit n = VRAM offset n * 64 KB). Host code that reads or writes VRAM
+ * on the GE's or the display's behalf wraps it in psp_mem_vram_quiet(+1/-1),
+ * so what is left is the game's own code and host code acting for it.
+ * `rfn`/`wfn` is the first access's function (psp_trace_last; 0 without
+ * PSPRECOMP_TRACE). */
+typedef struct {
+    uint64_t reads, writes;
+    uint32_t rpages, wpages;
+    uint32_t rfn, wfn;
+} psp_vram_traffic;
+extern psp_vram_traffic psp_mem_vram;
+/* Per host thread: the window thread scans out while the game thread runs. */
+void psp_mem_vram_quiet(int delta);
+
 void psp_mem_watch_write(uint32_t addr);
 /* Print each distinct function that reads `addr` (up to 16), once. */
 void psp_mem_watch_read(uint32_t addr);

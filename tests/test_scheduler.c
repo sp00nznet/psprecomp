@@ -28,6 +28,10 @@ static void worker(void) {
     uint32_t token = psp_cpu.r[PSP_REG_A0];
     REQUIRE(psp_cpu.r[PSP_REG_A1] == 0x12345678u);
     REQUIRE((psp_cpu.r[PSP_REG_SP] & 15) == 0);
+    /* $k0: the kernel's per-thread area at the top of the stack, $sp below it. */
+    const uint32_t k0 = psp_cpu.r[PSP_REG_K0];
+    REQUIRE(k0 && k0 == psp_cpu.r[PSP_REG_SP]);
+    REQUIRE((psp_read32(k0 + 0xC0) & 0xFFFF0000u) == 0x00040000u && psp_read32(k0 + 0xFC) == 0xFFFFFFFFu);
     /* A thread starts with its creator's $gp: a module's globals are
      * $gp-relative, and with 0 Pendemonium read its own code as data. */
     REQUIRE(psp_cpu.r[PSP_REG_GP] == 0x08A0C870u);
@@ -44,19 +48,9 @@ static void exits(void) {
     REQUIRE(0); /* longjmp must bypass this */
 }
 
-int main(void) {
-    REQUIRE(psp_mem_init() == 0);
-    psp_cpu_reset();
-    psp_cpu.r[PSP_REG_SP] = 0x08810000u;
-    psp_cpu.r[PSP_REG_GP] = 0x08A0C870u;
-    psp_hle_init();
-    psp_register(0x08801000u, worker);
-    psp_register(0x08801040u, exits);
-    psp_write8(0x08808000u, 's');
-    psp_write8(0x08808001u, 0);
-    uint32_t free_before = psp_sysmem_free();
-    /* More cycles than the thread table: slots, host handles and stacks must
-     * be reusable. Four workers share an empty semaphore each round. */
+/* More cycles than the thread table: slots, host handles and stacks must
+ * be reusable. Four workers share an empty semaphore each round. */
+static void lifecycles(uint32_t free_before) {
     for (uint32_t round = 0; round < 80; round++) {
         reached = finished = seen = 0;
         psp_write32(0x08809000u, 0);
@@ -101,10 +95,70 @@ int main(void) {
     }
     REQUIRE(call("sceKernelDeleteThread", id, 0, 0, 0) == 0);
     REQUIRE(psp_sysmem_free() == free_before);
+}
+
+#if PSPRECOMP_REAL_THREADS
+/* The fixed thread order (psp_clock_set_fixed): at each virtual instant the
+ * threads that can run go by priority, and time passes once for all of them,
+ * as on one PSP core. A body logs its letter after each of its delays. */
+static char     order[16];
+static uint64_t order_us[16];
+static int      order_n, done;
+static void delayer(void) {
+    uint32_t spec = psp_cpu.r[PSP_REG_A0];   /* letter | count << 8 | ms << 16 */
+    for (uint32_t i = 0; i < ((spec >> 8) & 0xFFu); i++) {
+        call("sceKernelDelayThread", (spec >> 16) * 1000u, 0, 0, 0);
+        order[order_n] = (char)spec;
+        order_us[order_n++] = psp_threadman_vtime_us();
+    }
+    done++;
+}
+static void fixed_order(void) {
+    static const uint32_t spec[3][2] = {     /* {spec, priority} */
+        {'A' | 4u << 8 | 3u << 16, 32}, {'B' | 3u << 8 | 5u << 16, 32}, {'C' | 2u << 8 | 3u << 16, 16}};
+    static const char     want[]    = "CABCAABAB";   /* C before A at 3 and 6 ms: priority 16 */
+    static const uint32_t want_ms[] = {3, 3, 5, 6, 6, 9, 10, 12, 15};
+    order_n = done = 0;
+    const uint64_t v0 = psp_threadman_vtime_us();
+    uint32_t ids[3];
+    for (int i = 0; i < 3; i++) {
+        psp_cpu.r[PSP_REG_T0] = 0;
+        ids[i] = call("sceKernelCreateThread", 0x08808000u, 0x08801080u, spec[i][1], 0x4000);
+        REQUIRE(call("sceKernelStartThread", ids[i], spec[i][0], 0, 0) == 0);
+    }
+    while (done < 3) psp_threadman_yield();
+    REQUIRE(order_n == 9);
+    for (int i = 0; i < 9; i++)
+        REQUIRE(order[i] == want[i] && order_us[i] - v0 == want_ms[i] * 1000u);
+    for (int i = 0; i < 3; i++) REQUIRE(call("sceKernelDeleteThread", ids[i], 0, 0, 0) == 0);
+}
+#endif
+
+int main(void) {
+    REQUIRE(psp_mem_init() == 0);
+    psp_cpu_reset();
+    psp_cpu.r[PSP_REG_SP] = 0x08810000u;
+    psp_cpu.r[PSP_REG_GP] = 0x08A0C870u;
+    psp_hle_init();
+    psp_register(0x08801000u, worker);
+    psp_register(0x08801040u, exits);
+    psp_write8(0x08808000u, 's');
+    psp_write8(0x08808001u, 0);
+    uint32_t free_before = psp_sysmem_free();
+    lifecycles(free_before);
+#if PSPRECOMP_REAL_THREADS
+    psp_register(0x08801080u, delayer);
+    psp_clock_set_fixed(1);
+    lifecycles(free_before);                 /* the same contract under the fixed order */
+    fixed_order();
+    fixed_order();                           /* and again, from a later virtual time */
+    psp_clock_set_fixed(0);
+#endif
     psp_threadman_reset(); /* joins ended hosts and destroys their locks */
     REQUIRE(psp_threadman_created() == 0 && psp_threadman_started() == 0);
     psp_mem_free();
-    printf("scheduler (%s): 320 worker lifecycles + 8 restarts passed\n",
-           PSPRECOMP_REAL_THREADS ? "host threads" : "inline default");
+    printf("scheduler (%s): 320 worker lifecycles + 8 restarts passed%s\n",
+           PSPRECOMP_REAL_THREADS ? "host threads" : "inline default",
+           PSPRECOMP_REAL_THREADS ? ", in host order and in fixed order; fixed-order timing passed" : "");
     return 0;
 }

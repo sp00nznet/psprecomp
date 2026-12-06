@@ -72,6 +72,7 @@ int psp_display_read(uint32_t *out) {
     const uint32_t addr = g_fb_addr, stride = g_fb_width, fmt = g_fb_format;
     if (!addr) return -1;
     const int bpp = (fmt == PSP_DISPLAY_PIXEL_FORMAT_8888) ? 4 : 2;
+    psp_mem_vram_quiet(+1);              /* scanout, not the game's CPU */
     for (int y = 0; y < PSP_SCREEN_H; y++) {
         for (int x = 0; x < PSP_SCREEN_W; x++) {
             uint32_t at = addr + (uint32_t)(y * (int)stride + x) * (uint32_t)bpp;
@@ -79,6 +80,7 @@ int psp_display_read(uint32_t *out) {
             out[y * PSP_SCREEN_W + x] = psp_color_expand(px, (int)fmt);
         }
     }
+    psp_mem_vram_quiet(-1);
     return 0;
 }
 
@@ -97,6 +99,8 @@ static void hle_SetFrameBuf(void) {
     g_fb_width  = psp_arg(1);
     g_fb_format = psp_arg(2);
     if (!g_fb_width) g_fb_width = 512;
+    psp_ge_vram_flip(g_fb_addr, g_fb_width, g_fb_format);
+    psp_render_current()->present(g_fb_addr, g_fb_width, (int)g_fb_format);
     psp_ret(SCE_KERNEL_ERROR_OK);
 }
 
@@ -107,11 +111,10 @@ static void hle_SetFrameBuf(void) {
  * whether the game is looping or stuck -- and the yield is what lets the
  * threads that feed that loop run. */
 static void hle_WaitVblank(void) {
-    g_vblank_count++;
     /* A frame boundary is the guest asking for time to pass, so it is the third
      * point where an interrupt is delivered (src/hle/intrman.c) -- and, on one
      * CPU, the most natural place to hand the CPU over. */
-    psp_threadman_frame_wait();
+    g_vblank_count += psp_threadman_frame_wait();
     psp_ret(SCE_KERNEL_ERROR_OK);
 }
 

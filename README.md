@@ -174,7 +174,7 @@ It does not yet render. Being specific about which parts are real:
 | **Runtime** | ✅ Working | Register file, memory map with cache mirrors, dispatch, static constructors |
 | **VFPU** | 🔨 Partial | Arithmetic, matrix ops, constants, immediates, prefixes applied, register moves, integer packing, rotations and cross products. In WTF only words that are data, not code, still trap |
 | **HLE firmware** | 🔨 Partial | 112 registrations across sysmem, threadman, GE, display, sascore, io, ctrl. Every NID verified against SHA-1 of its own name |
-| **GE rasterizer** | 🔨 Partial | Triangles, strips, fans, sprites; through mode and transformed (world/view/projection, viewport). Textures in every format including DXT, swizzled or not, with CLUTs; texture function, alpha test, depth test, blending, clear mode, scissor; per-vertex lighting; indexed drawing. Tests assert *where* pixels land and what colour they are. No near-plane clipping, fog or culling yet |
+| **GE rasterizer** | 🔨 Partial | Triangles, strips, fans, sprites, lines and points; through mode and transformed (world/view/projection, viewport). Textures in every format including DXT, swizzled or not, with CLUTs; texture function, alpha test, fog, depth test, blending, dithering, clear mode, scissor and drawing region, depth range, back-face culling; per-vertex lighting; indexed drawing; triangles cut at the near plane; perspective-correct texture coordinates. Tests assert *where* pixels land and what colour they are. No stencil, colour test or logic ops yet |
 | **Threading** | 🔨 Experimental opt-in | Inline execution by default; `PSPRECOMP_REAL_THREADS=ON` enables cooperative host threads, one CPU handed over at waits. See [threading modes](docs/THREADING.md) |
 | **A game on screen** | 🔨 In game | With `PSPRECOMP_REAL_THREADS=ON` the flagship goes from its title screen through its menu into games of Lumberjack and Pendemonium (lit 3D, DXT textures, depth), drawn by the software renderer, with sound mixed (not yet played to a device). With default inline execution it stops at a semaphore wait. See [BRINGUP.md](docs/BRINGUP.md) |
 
@@ -289,7 +289,7 @@ Neither can be linked into an MIT toolkit, and neither needs to be:
 |---|---|---|
 | [uofw](https://github.com/uofw/uofw) | **MIT** | A complete reverse engineering of the PSP firmware in readable C. The reference for the HLE layer. |
 | [pspsdk](https://github.com/pspdev/pspsdk) | **BSD** | Headers and the published ABI for `sceGu` / `sceKernel` / `sceAudio`. (`tools/PrxEncrypter` is GPL-3.0 and excluded.) |
-| **PPSSPP** | GPLv2+ | **Oracle only** — run as a separate process and compared against. No code copied, linked, or vendored. |
+| **PPSSPP** | GPLv2+ | **Oracle** — run as a separate process and compared against — and a behaviour reference: its software renderer's source was read for the rasterizer's exact rules, which are written fresh (see [docs/RENDERER.md](docs/RENDERER.md#prior-art)). No code copied, linked, or vendored. |
 | [pspautotests](https://github.com/hrydgard/pspautotests) | — | A hardware-validated behavioural corpus to check the runtime against. |
 
 Same arrangement `ps3recomp` has with RPCS3 and `lynxrecomp` has with Handy: the
@@ -305,8 +305,9 @@ Outside PRs are welcome; [CONTRIBUTING.md](CONTRIBUTING.md) says how.
 ## Legal
 
 This project contains no Sony code, no firmware images, and no decryption keys.
-It is a clean-room toolkit built from published documentation and MIT/BSD
-reverse-engineering work. Recompiling a game requires a dump you made from
+It is built from published documentation, MIT/BSD reverse-engineering work and
+observed emulator behaviour; the rasterizer's rules were also read from
+PPSSPP's source and written fresh, with no code copied. Recompiling a game requires a dump you made from
 media you own.
 
 ## License

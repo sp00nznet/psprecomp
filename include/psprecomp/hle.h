@@ -128,6 +128,8 @@ const char *psp_str(uint32_t addr, char *dst, size_t cap);
 /* Added for the power callback slots; the neighbouring codes are corrected on
  * the UMD/RTC branch (their values arrived from the same pspsdk source). */
 #define SCE_KERNEL_ERROR_ILLEGAL_ARGUMENT 0x800200D2
+#define SCE_KERNEL_ERROR_OUT_OF_MEMORY   0x80000022
+#define SCE_KERNEL_ERROR_INVALID_ID      0x80000100
 
 /* ---- the subsystems ------------------------------------------------------ */
 
@@ -148,10 +150,16 @@ uint32_t psp_display_framebuffer(void);
 void psp_ge_init(void);
 void psp_ge_register(void);
 void psp_ge_reset(void);
+void psp_ge_callbacks(void);    /* runs the GE's pending signal and finish callbacks */
 void psp_ge_dump_stats(FILE *out);
+void psp_ge_vram_flip(uint32_t addr, uint32_t width, uint32_t fmt);   /* PSPRECOMP_VRAM_LOG */
 uint64_t psp_ge_command_count(void);
+extern uint64_t psp_ge_cycles;     /* the GE's work in CPU cycles, for PSP-speed timing */
 uint64_t psp_ge_vertex_count(void);
 uint64_t psp_ge_pixels(void);
+/* Nonzero: log GE commands and primitives to stderr, as PSPRECOMP_TRACE_GE
+ * does for one vblank, for as long as the host keeps it set. */
+extern int psp_ge_trace_now;
 
 void psp_sas_init(void);
 void psp_sas_register(void);
@@ -197,7 +205,8 @@ void psp_threadman_yield(void);
 /* Park for `us` of virtual time, as sceKernelDelayThread does. For HLE calls
  * that block on hardware for a known time, such as blocking audio output. */
 void psp_threadman_delay(uint64_t us);
-void psp_threadman_frame_wait(void);
+/* Waits for the next vblank (or later ones, with PSP speed on); returns how many passed. */
+unsigned psp_threadman_frame_wait(void);
 
 /* Interrupt masking is per thread, and the cookie is the previous state --
  * which is why resuming a nested suspend does not enable interrupts. */
@@ -211,6 +220,20 @@ int  psp_threadman_intr_disabled(void);
 uint64_t psp_threadman_switches(void);
 uint64_t psp_threadman_parks(void);
 uint64_t psp_threadman_vtime_us(void);
+/* A fixed clock, for runs that must repeat: the epoch is a constant
+ * (2008-01-01 00:00 UTC) instead of the host's time at reset, and the libc
+ * time calls follow virtual time. Off by default. psp_clock_now_us() is what
+ * the guest's clocks read: epoch + virtual time. With real threads it also
+ * fixes the thread order: the thread that parks picks the next one by priority,
+ * and virtual time jumps to the next park's end when no thread can run. Set it
+ * before any guest thread starts. */
+void     psp_clock_set_fixed(int on);
+/* PSP speed, off by default: a frame whose CPU and GE work (psp_cycles,
+ * psp_ge_cycles, at 222 MHz) runs past a vblank waits for a later one, so a game
+ * slows down where the PSP did. PSPRECOMP_SPEED_LOG=1 logs each frame's work. */
+void     psp_clock_set_psp_speed(int on);
+int      psp_clock_fixed(void);
+uint64_t psp_clock_now_us(void);
 /* Parks after which another thread had run (so the CPU really was handed over),
  * and the ones that gave up before the thread they waited for was scheduled.
  * See the handover in src/hle/threadman.c. */
