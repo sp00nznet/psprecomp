@@ -594,11 +594,18 @@ static void sw_line(const psp_vertex *a, const psp_vertex *b, const psp_draw_sta
  * overlapping. Texture coordinates run linearly from one corner to the other,
  * so swapped corners mirror the image. */
 static void sw_sprite(const psp_vertex *a, const psp_vertex *b, const psp_draw_state *st) {
+    if (a->behind || b->behind) return;     /* not cut at the near plane: dropped whole, as PPSSPP's clipper does */
     const int X0 = a->x < b->x ? a->x : b->x, X1 = a->x > b->x ? a->x : b->x;
     const int Y0 = a->y < b->y ? a->y : b->y, Y1 = a->y > b->y ? a->y : b->y;
     if (X0 == X1 || Y0 == Y1) return;
-    const int x0 = -px_floor(SUB / 2 - X0), x1 = px_floor(X1 - SUB / 2);   /* ceil, floor of (X - 8) / 16 */
-    const int y0 = -px_floor(SUB / 2 - Y0), y1 = px_floor(Y1 - SUB / 2);
+    /* ceil, floor of (X - 8) / 16, within the scissor: fragment() drops the
+     * rest anyway, and a corner just in front of the eye lands millions of pixels out. */
+    int x0 = -px_floor(SUB / 2 - X0), x1 = px_floor(X1 - SUB / 2);
+    int y0 = -px_floor(SUB / 2 - Y0), y1 = px_floor(Y1 - SUB / 2);
+    if (x0 < st->sc_x0) x0 = st->sc_x0;
+    if (x1 > st->sc_x1) x1 = st->sc_x1;
+    if (y0 < st->sc_y0) y0 = st->sc_y0;
+    if (y1 > st->sc_y1) y1 = st->sc_y1;
     const float du = (b->u - a->u) * SUB / (float)(b->x - a->x);
     const float dv = (b->v - a->v) * SUB / (float)(b->y - a->y);
     const int linear = tex_linear(st, du, dv);

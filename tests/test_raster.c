@@ -281,6 +281,45 @@ static void test_near_clip(void) {
     CHECK(pixel(240, 200) == EMPTY, "the far edge is at y 204: 0x%08X", pixel(240, 200));
 }
 
+/* Sprites aren't cut at the near plane: one with a corner behind the eye is
+ * dropped whole (PPSSPP's software clipper does the same), and one in front
+ * is drawn. Same perspective as above: (-1, -1, -2) lands on (120, 204), and
+ * a corner at z +2 is behind the eye, so it has no screen position at all.
+ * The one in front goes first, so the one behind finds a real position left
+ * in its vertex's place. */
+static void test_sprite_behind(void) {
+    for (int pass = 0; pass < 2; pass++) {
+        psp_ge_reset();
+        clear_fb();
+        g_pc = 0;
+        cmd(0x10, (VERTS >> 8) & 0xFF0000);
+        cmd(0x9C, FB & 0xFFFFFF);
+        cmd(0x9D, ((FB >> 8) & 0xFF0000) | 480);
+        cmd(0x12, (7u << 2) | (3u << 7));           /* 8888, float xyz */
+        cmd(0x01, VERTS & 0xFFFFFF);
+        fcmd(0x42, 240.0f);  fcmd(0x43, -136.0f);
+        fcmd(0x45, 2048.0f); fcmd(0x46, 2048.0f);
+        cmd(0x4C, (2048 - 240) << 4);
+        cmd(0x4D, (2048 - 136) << 4);
+        cmd(0x3E, 0);
+        const float proj[16] = { 1, 0, 0, 0,  0, 1, 0, 0,  0, 0, -101.0f / 99, -1,  0, 0, -200.0f / 99, 0 };
+        for (int k = 0; k < 16; k++) fcmd(0x3F, proj[k]);
+        const float spr[2][3] = { { -1, -1, -2 }, { 1, 1, pass ? 2.0f : -2.0f } };
+        for (int i = 0; i < 2; i++) {
+            uint32_t a = VERTS + (uint32_t)i * 16;
+            psp_write32(a, 0xFFFFFFFFu);
+            for (int k = 0; k < 3; k++) psp_write32(a + 4 + (uint32_t)k * 4, fbits(spr[i][k]));
+        }
+        cmd(0x04, (6u << 16) | 2);                  /* sprites */
+        end_list();
+        int drawn = 0;
+        for (int y = 0; y < 272; y += 4)
+            for (int x = 0; x < 480; x += 4) drawn += pixel(x, y) != EMPTY;
+        if (!pass) CHECK(pixel(240, 136) == 0xFFFFFFFFu, "a sprite in front draws: 0x%08X", pixel(240, 136));
+        else CHECK(drawn == 0, "a sprite with a corner behind the eye draws nothing: %d pixels", drawn);
+    }
+}
+
 /* A textured floor running from z -2 (screen y 204) to z -6 (y 158.7), v 1 at
  * the near edge and 0 at the far one. The texel boundary v = 0.5 lies at z -4,
  * screen y 170; affine interpolation puts it at the screen midpoint, y 181. */
@@ -1218,6 +1257,7 @@ int main(void) {
     test_clipping();
     test_transformed_quad();
     test_near_clip();
+    test_sprite_behind();
     test_perspective_texture();
     test_lines_and_points();
     test_triangle_strip();

@@ -84,7 +84,9 @@ What a backend other than software relies on:
 
 - **Whole primitives.** Transformed triangles arrive unclipped, vertices behind
   the eye included and flagged. The software backend cuts them at the near
-  plane itself; a GPU clips in hardware. Each vertex keeps its model-space
+  plane itself; a GPU clips in hardware. Sprites are never cut: one with a
+  corner behind the eye is dropped whole, as PPSSPP's software clipper does
+  (a vertex behind the eye has no screen position). Each vertex keeps its model-space
   position and `st->xf` the world, view and projection matrices, the
   viewport and the fog terms (FOG1, FOG2), so a primitive can be drawn again
   through another view, fog included (frame interpolation). `psp_project()` is
