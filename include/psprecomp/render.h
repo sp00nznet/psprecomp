@@ -42,12 +42,14 @@ typedef struct {
 /* The transform a transformed primitive went through. Matrices are in the
  * GE's order, column by column: world and view 4x3 (the last column is the
  * translation), projection 4x4. Clip space to screen: x * xscale / w + xpos,
- * minus the offset, and the same for y and z. */
+ * minus the offset, and the same for y and z. The fog terms come along so a
+ * primitive drawn through another view gets its fog again. */
 typedef struct {
     float world[12], view[12], proj[16];
     float xscale, yscale, zscale;
     float xpos, ypos, zpos;
     float offx, offy;        /* OFFSETX/OFFSETY, in pixels */
+    float fog_end, fog_slope;/* FOG1, FOG2: psp_vertex.fog = (view z + end) * slope */
 } psp_xform;
 
 /* Clip space to a screen position, as the GE rounds it (12.4). Returns 0
@@ -143,6 +145,10 @@ typedef struct {
     /* The transform of a transformed primitive; NULL in through mode. Valid
      * for the call only: a backend that keeps it must copy it. */
     const psp_xform *xf;
+    /* Where the primitive's vertices were read (IADDR's index list when
+     * indexed): the same mesh drawn in two frames usually has the same one,
+     * which lets a backend pair them up. Not part of `id`. */
+    uint32_t vaddr;
     /* Changes whenever a state command ran since the last primitive, so two
      * primitives with the same id can share a batch and a cached pipeline. */
     uint32_t id;

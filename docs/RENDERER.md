@@ -85,10 +85,14 @@ What a backend other than software relies on:
 - **Whole primitives.** Transformed triangles arrive unclipped, vertices behind
   the eye included and flagged. The software backend cuts them at the near
   plane itself; a GPU clips in hardware. Each vertex keeps its model-space
-  position and `st->xf` the world, view and projection matrices and the
-  viewport, so a primitive can be drawn again through another view (frame
-  interpolation). `psp_project()` is the one place that rounds clip space to
-  the GE's 12.4 screen position.
+  position and `st->xf` the world, view and projection matrices, the
+  viewport and the fog terms (FOG1, FOG2), so a primitive can be drawn again
+  through another view, fog included (frame interpolation). `psp_project()` is
+  the one place that rounds clip space to the GE's 12.4 screen position.
+- **Pairing across frames.** `st->vaddr` is the address the primitive's
+  vertices were read from (the index list's when indexed). The same mesh drawn
+  in two frames usually has the same one, so a backend can pair primitives up.
+  It is not part of the state id.
 - **State id.** `st->id` changes whenever the draw state differs from the
   previous primitive's (a CLOAD always counts), so equal ids can share a batch
   and a cached pipeline. Matrices are not part of it.
@@ -136,8 +140,6 @@ Interface work still open for a GPU backend:
   a vertex-range call would save the copying.
 - **GPU-drawn VRAM read by the interpreter**: a CLUT load or texture fetch from VRAM a GPU
   backend has drawn into is not reported to the backend before the read.
-- **Fog for a redraw**: FOG1 and FOG2 are not in `psp_xform`, so a backend drawing a
-  primitive again through another view cannot recompute `psp_vertex.fog`.
 
 ## The SDL3 + Vulkan backend, when it happens
 

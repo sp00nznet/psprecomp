@@ -182,7 +182,6 @@ static struct {
 } g_lt;
 static uint32_t g_zbp, g_zbw;
 static float g_morph[8];                /* MW0-7: weights of a morphed vertex's sets */
-static float g_fog_end, g_fog_slope;    /* FOG1, FOG2 */
 /* The scissor's far corner as set, and REGION2's: drawing stops at the nearer. */
 static int g_sc_x1, g_sc_y1, g_rg_x2, g_rg_y2;
 
@@ -365,7 +364,6 @@ void psp_ge_reset(void) {
     g_ds.sc_y1 = g_sc_y1 = 271;
     g_rg_x2 = g_rg_y2 = 1023;
     g_ds.maxz = 0xFFFF;
-    g_fog_end = g_fog_slope = 0;
     g_ds.zwrite = 1;
     memset(&g_lt, 0, sizeof g_lt);
     memset(g_morph, 0, sizeof g_morph);
@@ -593,7 +591,7 @@ static int read_vertex(uint32_t addr, uint32_t vtype, int onesize, int tex_off, 
     memcpy(out->pos, pos, sizeof out->pos);
     float vz;
     to_clip(pos, out->clip, &vz);
-    if (g_ds.fog) out->fog = (vz + g_fog_end) * g_fog_slope;
+    if (g_ds.fog) out->fog = (vz + g_xf.m.fog_end) * g_xf.m.fog_slope;
     if (!psp_project(&g_xf.m, out->clip, out)) { out->behind = 1; g_xf.behind++; }
     return 1;
 }
@@ -708,6 +706,7 @@ static void draw_prim(uint32_t type, uint32_t count) {
     const int isz = ISZ[VT_INDEX(g_ge.vtype)];
     if (isz && !g_ge.iaddr) { g_unsupported += count; return; }
 
+    const uint32_t first = isz ? g_ge.iaddr : g_ge.vaddr;     /* psp_draw_state.vaddr */
     static psp_vertex v[65536];
     uint32_t n = 0;
     for (; n < count; n++) {
@@ -737,6 +736,7 @@ static void draw_prim(uint32_t type, uint32_t count) {
     /* A new id when the state differs from the last primitive's. CLOAD
      * changes the CLUT's bytes behind the same pointer, so it forces one. */
     g_ds.xf = NULL;
+    g_ds.vaddr = 0;
     g_ds.id = g_ds_last.id;
     if (g_clut_loaded || memcmp(&g_ds, &g_ds_last, sizeof g_ds)) {
         g_ds.id++;
@@ -744,6 +744,7 @@ static void draw_prim(uint32_t type, uint32_t count) {
         g_clut_loaded = 0;
     }
     g_ds.xf = VT_THROUGH(g_ge.vtype) ? NULL : &g_xf.m;
+    g_ds.vaddr = first;
     psp_render_current()->draw((int)type, v, (int)n, &g_ds);
 }
 
@@ -986,8 +987,8 @@ static void walk_list(ge_queue *q) {
             break;
         case GE_CULL:  g_ds.cull_ccw = arg & 1; break;
         case GE_FGE:   g_ds.fog = arg & 1; break;
-        case GE_FOG1:  g_fog_end = f24(arg); break;
-        case GE_FOG2:  g_fog_slope = f24(arg); break;
+        case GE_FOG1:  g_xf.m.fog_end = f24(arg); break;
+        case GE_FOG2:  g_xf.m.fog_slope = f24(arg); break;
         case GE_FC:    g_ds.fog_color = arg; break;
         case GE_DTE:   g_ds.dither = arg & 1; break;
         case GE_MINZ:  g_ds.minz = (int)(arg & 0xFFFF); break;
