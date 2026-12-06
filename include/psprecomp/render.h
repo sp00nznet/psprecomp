@@ -107,6 +107,10 @@ typedef struct {
     int      clut_shift;     /* CMODE bits 2-6 */
     int      clut_mask;      /* CMODE bits 8-15 */
     int      clut_start;     /* CMODE bits 16-20, in units of 16 entries */
+    uint32_t clut_cmode;     /* CMODE as written, all 24 bits */
+    int      clut_load_bytes;/* bytes the last CLOAD with a nonzero size copied */
+    int      clut_max_bytes; /* the most any CLOAD has copied; with the two above,
+                                what a texture pack's CLUT hash covers */
 
     int      blend;          /* ABE */
     int      blend_src, blend_dst, blend_op;   /* ALPHA */

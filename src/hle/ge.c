@@ -165,7 +165,7 @@ static psp_draw_state g_ds;
 static psp_draw_state g_ds_last;   /* the last primitive's, for its id */
 static int g_clut_loaded;          /* a CLOAD since the last primitive */
 static uint32_t g_tbp, g_tbw, g_cbp, g_psm;
-static uint8_t  g_clut[1024];      /* the GE's CLUT cache, filled by CLOAD */
+static uint8_t  g_clut[2048];      /* the GE's CLUT cache, filled by CLOAD (up to 2016 bytes); clut_entry reads up to 2 KB */
 /* A vertex with no colour takes the material colour: AMC's RGB, AMA's alpha. */
 static uint32_t g_material = 0xFFFFFFFFu;
 
@@ -945,9 +945,12 @@ static void walk_list(ge_queue *q) {
         case GE_CBP:   g_cbp = (g_cbp & 0xFF000000u) | arg; break;
         case GE_CBPH:  g_cbp = (g_cbp & 0x00FFFFFFu) | ((arg & 0x0F0000u) << 8); break;
         case GE_CLOAD: {
-            uint32_t n = (arg & 0x3F) * 32u;
-            if (n > sizeof g_clut) n = sizeof g_clut;
+            const uint32_t n = (arg & 0x3F) * 32u;      /* at most 2016: fits */
             for (uint32_t i = 0; i < n; i++) g_clut[i] = psp_read8(g_cbp + i);
+            if (n) {
+                g_ds.clut_load_bytes = (int)n;
+                if ((int)n > g_ds.clut_max_bytes) g_ds.clut_max_bytes = (int)n;
+            }
             g_clut_loaded = 1;
             if (vram_log() && in_vram(g_cbp)) {
                 char s[80];
@@ -957,6 +960,7 @@ static void walk_list(ge_queue *q) {
             break;
         }
         case GE_CMODE:
+            g_ds.clut_cmode = arg;
             g_ds.clut_fmt = (int)(arg & 3);
             g_ds.clut_shift = (int)((arg >> 2) & 0x1F);
             g_ds.clut_mask = (int)((arg >> 8) & 0xFF);
