@@ -702,8 +702,30 @@ static void boot_record(void) {
  * "let the others run". */
 void psp_threadman_yield(void) { park_for(W_DELAY, TICK_US); }
 
+/* The display's vblank period on the host clock: 1001/60000 s, 59.94 Hz. */
+#define VBLANK_REAL_US 16683ull
+
 void psp_threadman_frame_wait(void) {
     deliver_tick();
+#if PSPRECOMP_REAL_THREADS
+    if (!g_fixed_clock) {
+        /* Real time: the wait ends at the display's next vblank, as on hardware, so a
+         * game runs at its own frame rate, not the host's. Parked a tick at a time,
+         * so the other threads run meanwhile. The deadline clock: on Windows the
+         * performance counter, as the wall clock steps and ticks coarsely. */
+        static uint64_t grid;
+        uint64_t now = host_deadline_us();
+        if (!grid) grid = now;
+        const uint64_t next = grid + ((now - grid) / VBLANK_REAL_US + 1) * VBLANK_REAL_US;
+        while ((now = host_deadline_us()) < next) {
+            const uint64_t chunk = next - now < TICK_US ? next - now : TICK_US;
+            park_for(W_DELAY, chunk);
+            g_vtime_us -= chunk;        /* the CPU is ours again: the wait counts as one frame, below */
+        }
+        g_vtime_us += FRAME_US;         /* virtual time a frame a vblank, as before, so it keeps step with real time */
+        return;
+    }
+#endif
     park_for(W_DELAY, FRAME_US);
 }
 

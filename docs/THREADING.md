@@ -61,7 +61,11 @@ host's scheduler:
 
 It is still cooperative: a thread runs until it parks, and a woken thread of
 higher priority waits for that park. Without the fixed clock (the default),
-the host's scheduler and host time still decide. `tests/test_scheduler.c`
+the host's scheduler and host time still decide, and a vblank wait
+(`psp_threadman_frame_wait`) ends at the next vblank of a 59.94 Hz grid on the
+host clock, as on hardware, so a game runs at its own frame rate rather than
+the host's. Either way a vblank wait counts as one frame of virtual time.
+`tests/test_scheduler.c`
 runs its lifecycle stress in both orders and checks the fixed order's turns
 and times.
 
