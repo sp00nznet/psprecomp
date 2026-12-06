@@ -34,7 +34,7 @@ typedef struct {
      * the primitive again through a different view -- what frame
      * interpolation does. */
     float    clip[4];        /* clip space: x, y, z, w */
-    float    pos[3];         /* model space, before WORLD */
+    float    pos[3];         /* model space (after morphing and skinning), before WORLD */
     float    fog;            /* fog factor: 1 none, 0 all fog colour, from
                                 (view z + FOG1) * FOG2; 1 unless fog is on */
 } psp_vertex;
@@ -135,6 +135,17 @@ typedef struct {
     int8_t   dither_matrix[16];                 /* DITH0-3 */
     int      minz, maxz;     /* MINZ, MAXZ: transformed fragments outside are
                                 dropped, clear mode too */
+    int      ctest;          /* CTE: colour test, after fog (not clear mode) */
+    int      ctest_func;     /* CTST: 0 never, 1 always, 2 equal, 3 not equal */
+    uint32_t ctest_ref, ctest_mask;             /* CREF, CMSK: RGB, 24 bits */
+    int      stest;          /* STE: stencil test on the framebuffer's alpha */
+    int      stest_func;     /* STST: ref against the stencil, 0 never .. 7 >= */
+    int      stest_ref, stest_mask;             /* STST: compared as (x & mask) */
+    int      sop_fail, sop_zfail, sop_zpass;    /* SOP: 0 keep, 1 zero, 2 replace,
+                                                   3 invert, 4 incr, 5 decr */
+    int      logic;          /* LOE: logic op on RGB after blending */
+    int      logic_op;       /* LOP: 0 clear .. 15 set (GL's order) */
+    uint32_t write_mask;     /* PMSKC | PMSKA << 24: bits set are left as they were */
 
     int      ztest;          /* ZTE */
     int      zfunc;          /* ZTST: 0 never .. 7 greater-or-equal */

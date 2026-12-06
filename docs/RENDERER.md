@@ -110,7 +110,7 @@ What a backend other than software relies on:
 
 | Backend | State | Notes |
 |---|---|---|
-| **software** | Working | The reference. Triangles, strips, fans, sprites, lines and points; perspective-correct texture coordinates for transformed vertices; textures (all formats including DXT, swizzle, CLUTs) through the shared `psp_tex_fetch()`; texture function, alpha test, fog, depth test, blend, dithering, clear mode, scissor, drawing region, depth range, back-face culling, in the order of PPSSPP's software renderer; lighting, indexed drawing and vertex morphing in the interpreter; 12.4 subpixel positions with PPSSPP's sample points and edge rules. Tests assert pixel positions and colours. Not yet: see [Not yet built](#not-yet-built). No GPU, no dependencies, runs in CI. |
+| **software** | Working | The reference. Triangles, strips, fans, sprites, lines and points; perspective-correct texture coordinates for transformed vertices; textures (all formats including DXT, swizzle, CLUTs) through the shared `psp_tex_fetch()`; texture function, alpha test, fog, colour test, stencil test and operations (on the framebuffer's alpha), depth test, blend, dithering, logic ops, write masks, clear mode, scissor, drawing region, depth range, back-face culling, in the order of PPSSPP's software renderer; lighting, indexed drawing, vertex morphing and skinning in the interpreter; 12.4 subpixel positions with PPSSPP's sample points and edge rules. Tests assert pixel positions and colours. Not yet: see [Not yet built](#not-yet-built). No GPU, no dependencies, runs in CI. |
 | **null** | Working | Counts primitives, draws nothing. What the bring-up host uses when the question is "did it ask to draw". |
 | **sdl3-vulkan** | Not started | The intended presentation path. See below. |
 
@@ -123,18 +123,21 @@ with PPSSPP's output.
 
 | Feature | Commands | Today |
 |---|---|---|
-| Stencil test and stencil ops (the framebuffer alpha) | STE 0x24, STST 0xDC, SOP 0xDD | A draw leaves the alpha byte alone; only clears write it |
-| Colour test | CTE 0x27, CTST 0xD8, CREF 0xD9, CMSK 0xDA | Every fragment passes |
-| Logic ops | LOE 0x28, LOP 0xE6 | Not applied |
-| Colour and alpha write masks | PMSKC 0xE8, PMSKA 0xE9 | All bits written |
-| Skinning (bone matrices, vertex weights) | BOFS 0x2A, BONE 0x2B, VTYPE weights | A primitive with weights is skipped |
 | Bezier and spline patches | BEZIER 0x05, SPLINE 0x06, PSUB 0x36 | Counted, not drawn |
-| Block transfers (VRAM copies) | TRXSBP 0xB2 .. TRXKICK 0xEA | Not performed |
 | Mip levels and per-pixel filter choice | TBP1-7, TBW1-7, TSIZE1-7, TFLT mip modes, TLEVEL 0xC8 | Level 0 only; one filter per primitive |
 | Texture projection and environment mapping | TMAP 0xC0, TEXSHADELS 0xC1, TMS/TMATRIX 0x40-0x41 | UV mapping only |
 | Bounding-box test | BBOX 0x07, BJUMP 0x09 | Never jumps: the enclosed draws always run |
 | Signals and finish callbacks | SIGNAL 0x0E, `sceGeSetCallback` | Ignored |
 | Fog with an infinite or NaN FOG1/FOG2 | FOG1 0xCD, FOG2 0xCE | PPSSPP special-cases these; plain arithmetic here |
+
+The colour test, the stencil test and its operations, logic ops and the write masks
+follow PPSSPP's rules and have `test_raster` cases (`test_pixel_ops`), as do block
+transfers (TRXKICK, `test_block_transfer`: rows copied as if through a temporary, each
+destination row reported to the backend as written; a row past the end of memory is
+skipped and counted, where PPSSPP wraps it through VRAM's mirrors) and skinning
+(`test_skinning`: up to eight bone matrices, after morphing, in plain float where the GE
+rounds each product and sum to float24). No game that uses them has been compared with
+PPSSPP's output yet.
 
 Interface work still open for a GPU backend:
 

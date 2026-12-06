@@ -127,6 +127,27 @@
 #define GE_ALPHA        0xDF
 #define GE_SFIX         0xE0
 #define GE_DFIX         0xE1
+#define GE_STE          0x24
+#define GE_CTE          0x27
+#define GE_LOE          0x28
+#define GE_CTST         0xD8
+#define GE_CREF         0xD9
+#define GE_CMSK         0xDA
+#define GE_STST         0xDC
+#define GE_SOP          0xDD
+#define GE_LOP          0xE6
+#define GE_PMSKC        0xE8
+#define GE_PMSKA        0xE9
+#define GE_BOFS         0x2A
+#define GE_BONE         0x2B
+#define GE_TRXSBP       0xB2
+#define GE_TRXSBW       0xB3
+#define GE_TRXDBP       0xB4
+#define GE_TRXDBW       0xB5
+#define GE_TRXKICK      0xEA
+#define GE_TRXPOS       0xEB
+#define GE_TRXDPOS      0xEC
+#define GE_TRXSIZE      0xEE
 
 #define MAX_QUEUES 8
 #define GE_STACK   8
@@ -165,6 +186,7 @@ static psp_draw_state g_ds;
 static psp_draw_state g_ds_last;   /* the last primitive's, for its id */
 static int g_clut_loaded;          /* a CLOAD since the last primitive */
 static uint32_t g_tbp, g_tbw, g_cbp, g_psm;
+static uint32_t g_trx[8];           /* TRXSBP, TRXSBW, TRXDBP, TRXDBW, TRXPOS, TRXDPOS, -, TRXSIZE */
 static uint8_t  g_clut[2048];      /* the GE's CLUT cache, filled by CLOAD (up to 2016 bytes); clut_entry reads up to 2 KB */
 /* A vertex with no colour takes the material colour: AMC's RGB, AMA's alpha. */
 static uint32_t g_material = 0xFFFFFFFFu;
@@ -182,6 +204,8 @@ static struct {
 } g_lt;
 static uint32_t g_zbp, g_zbw;
 static float g_morph[8];                /* MW0-7: weights of a morphed vertex's sets */
+static float g_bone[96];                /* BONE: eight 4x3 bone matrices, column by column */
+static uint32_t g_bone_at;              /* BOFS: where the next BONE goes */
 /* The scissor's far corner as set, and REGION2's: drawing stops at the nearer. */
 static int g_sc_x1, g_sc_y1, g_rg_x2, g_rg_y2;
 
@@ -340,6 +364,7 @@ static struct {
     uint64_t unknown;
     uint64_t lists;
     uint64_t finishes;
+    uint64_t transfers, transfer_rows_skipped;  /* TRXKICK */
     uint64_t op_count[256];     /* undecoded commands, by opcode */
     uint32_t op_last[256];      /* and the last argument each one carried */
 } g_ge;
@@ -367,6 +392,9 @@ void psp_ge_reset(void) {
     g_ds.zwrite = 1;
     memset(&g_lt, 0, sizeof g_lt);
     memset(g_morph, 0, sizeof g_morph);
+    memset(g_bone, 0, sizeof g_bone);
+    g_bone_at = 0;
+    memset(g_trx, 0, sizeof g_trx);
     g_zbp = g_zbw = 0;
     xf_reset();
     psp_render_reset_pixels();
@@ -395,6 +423,9 @@ void psp_ge_dump_stats(FILE *out) {
                 fprintf(out, "      0x%02X x%-8llu last arg 0x%06X\n", i,
                         (unsigned long long)g_ge.op_count[i], g_ge.op_last[i]);
     }
+    if (g_ge.transfers)
+        fprintf(out, "    block transfers: %llu (%llu rows outside memory skipped)\n",
+                (unsigned long long)g_ge.transfers, (unsigned long long)g_ge.transfer_rows_skipped);
     fprintf(out, "    pixels written: %llu\n", (unsigned long long)psp_render_pixels());
     if (g_xf.behind)
         fprintf(out, "    %llu vertices behind the eye; their triangles cut at the near plane\n",
@@ -403,7 +434,7 @@ void psp_ge_dump_stats(FILE *out) {
         fprintf(out, "    %llu texels in an undecoded format (DXT), drawn magenta\n",
                 (unsigned long long)psp_render_unsupported_texels());
     if (g_unsupported)
-        fprintf(out, "    %llu vertices in an unsupported format (skinned, or no position)\n",
+        fprintf(out, "    %llu vertices in an unsupported format (no position)\n",
                 (unsigned long long)g_unsupported);
 }
 
@@ -419,8 +450,9 @@ uint64_t psp_ge_vertex_count(void)  { return g_ge.vertices; }
  *    where positions go through world, view and projection and the viewport,
  *    and texture coordinates are normalised and scaled by UV scale/offset.
  *    Transformed vertices are lit (four lights, per vertex) and get a depth.
- *    Morphed vertices blend their sets by MW0-7. Skinning and the texture
- *    matrix are not done (docs/RENDERER.md, "Not yet built"); near-plane
+ *    Morphed vertices blend their sets by MW0-7, then skinned ones their
+ *    bone matrices. The texture matrix is not done (docs/RENDERER.md, "Not
+ *    yet built"); near-plane
  *    clipping is the backend's.
  *  - Position, normal and texture coordinates as 8- or 16-bit or float;
  *    colour as 8888, the 16-bit formats, or none; 8- or 16-bit indices.
@@ -440,6 +472,7 @@ uint64_t psp_ge_vertex_count(void)  { return g_ge.vertices; }
 #define VT_POS(v)     (((v) >> 7) & 3)
 #define VT_WEIGHT(v)  (((v) >> 9) & 3)
 #define VT_INDEX(v)   (((v) >> 11) & 3)
+#define VT_WEIGHTS(v) ((((v) >> 14) & 7) + 1)
 #define VT_MORPHS(v)  ((((v) >> 18) & 7) + 1)
 #define VT_THROUGH(v) (((v) >> 23) & 1)
 
@@ -450,7 +483,7 @@ uint64_t psp_ge_pixels(void) { return psp_render_pixels(); }
  * a fixed order (weights, texture, colour, normal, position) and each is
  * aligned to its own size, which is what makes the stride awkward enough to be
  * worth computing rather than assuming. */
-static int vertex_layout(uint32_t vtype, int *tex_off, int *col_off, int *nrm_off, int *pos_off) {
+static int vertex_layout(uint32_t vtype, int *wgt_off, int *tex_off, int *col_off, int *nrm_off, int *pos_off) {
     static const int tex_sz[4]   = { 0, 1, 2, 4 };
     static const int col_sz[8]   = { 0, 0, 0, 0, 2, 2, 2, 4 };
     static const int norm_sz[4]  = { 0, 1, 2, 4 };
@@ -462,7 +495,9 @@ static int vertex_layout(uint32_t vtype, int *tex_off, int *col_off, int *nrm_of
     int n = norm_sz[VT_NORMAL(vtype)] * 3;
     int p = pos_sz[VT_POS(vtype)] * 3;
 
-    if (VT_WEIGHT(vtype)) return 0;          /* skinning: not handled */
+    const int ws = pos_sz[VT_WEIGHT(vtype)];  /* weights first, 1, 2 or 4 bytes each */
+    if (ws) { *wgt_off = 0; off = ws * (int)VT_WEIGHTS(vtype); align = ws; }
+    else *wgt_off = -1;
 
     int ts = tex_sz[VT_TEX(vtype)];
     if (ts) { off = (off + ts - 1) & ~(ts - 1); *tex_off = off; off += t; if (ts > align) align = ts; }
@@ -494,6 +529,27 @@ static void read3(uint32_t a, int fmt, int raw, float v[3]) {
     }
 }
 
+/* Skinning (PPSSPP's ApplyGESkinning, in plain float where the GE rounds to
+ * float24): each bone's translation plus its columns times the position,
+ * scaled by the bone's weight and summed over the bones; the normal the same
+ * without the translation. Before the world matrix. */
+static void skin(const float *wgt, int n, float pos[3], float nrm[3]) {
+    float p[3] = { 0, 0, 0 }, q[3] = { 0, 0, 0 };
+    for (int b = 0; b < n; b++) {
+        if (wgt[b] == 0.0f) continue;
+        const float *m = g_bone + b * 12;
+        for (int c = 0; c < 3; c++) {
+            p[c] += wgt[b] * m[9 + c];
+            for (int j = 0; j < 3; j++) {
+                p[c] += pos[j] * (wgt[b] * m[3 * j + c]);
+                q[c] += nrm[j] * (wgt[b] * m[3 * j + c]);
+            }
+        }
+    }
+    memcpy(pos, p, sizeof p);
+    memcpy(nrm, q, sizeof q);
+}
+
 /* A morphed vertex's 16-bit colour, weighted: PPSSPP scales each field by
  * 255 / its maximum rather than replicating bits, and 565 is opaque. */
 static void morph_color16(uint32_t c, int fmt, float w, float col[4]) {
@@ -507,9 +563,9 @@ static void morph_color16(uint32_t c, int fmt, float w, float col[4]) {
 /* One vertex of `morphs` sets, `onesize` bytes apart. A single set is read as
  * it is; more are summed with the MW0-7 weights, each component, as PPSSPP's
  * morph decoders do. */
-static int read_vertex(uint32_t addr, uint32_t vtype, int onesize, int tex_off, int col_off,
+static int read_vertex(uint32_t addr, uint32_t vtype, int onesize, int wgt_off, int tex_off, int col_off,
                        int nrm_off, int pos_off, psp_vertex *out) {
-    float pos[3] = { 0, 0, 0 }, nrm[3] = { 0, 0, 0 }, col[4] = { 0, 0, 0, 0 };
+    float pos[3] = { 0, 0, 0 }, nrm[3] = { 0, 0, 0 }, col[4] = { 0, 0, 0, 0 }, wgt[8] = { 0 };
     /* Through mode reads 8/16-bit values as integers; transformed mode reads
      * them as fixed point, signed for positions. */
     const int through = (int)VT_THROUGH(vtype);
@@ -533,6 +589,13 @@ static int read_vertex(uint32_t addr, uint32_t vtype, int onesize, int tex_off, 
         /* PPSSPP's through-mode decoders morph only colour: uv and position are the first set's. */
         if (through && m) continue;
         const float wp = through ? 1.0f : w;
+        if (wgt_off >= 0 && !through)       /* unsigned: 8-bit / 128, 16-bit / 32768, or float */
+            for (int k = 0; k < (int)VT_WEIGHTS(vtype); k++) {
+                const uint32_t at = a + (uint32_t)wgt_off;
+                const int f = (int)VT_WEIGHT(vtype);
+                wgt[k] += w * (f == 1 ? psp_read8(at + (uint32_t)k) / 128.0f
+                             : f == 2 ? psp_read16(at + (uint32_t)k * 2) / 32768.0f : psp_read_f32(at + (uint32_t)k * 4));
+            }
         if (tex_off >= 0) {
             const uint32_t t = a + (uint32_t)tex_off;
             float u, v;
@@ -584,7 +647,9 @@ static int read_vertex(uint32_t addr, uint32_t vtype, int onesize, int tex_off, 
         out->z = pos[2];
         return 1;
     }
+    if (wgt_off >= 0) skin(wgt, (int)VT_WEIGHTS(vtype), pos, nrm);
     if (g_lt.enable) {
+        /* After skinning: PPSSPP's ApplyGESkinning skins only a normal the vertex has. */
         if (nrm_off < 0) nrm[2] = 1;
         out->rgba = light_vertex(pos, nrm, out->rgba);
     }
@@ -693,8 +758,8 @@ static void draw_prim(uint32_t type, uint32_t count) {
                 g_ds.atest, g_ds.clear, g_ds.ztest, g_ds.zfunc, g_ds.zwrite);
     if (!g_ge.vaddr) { g_unsupported += count; return; }
 
-    int tex_off = -1, col_off = -1, nrm_off = -1, pos_off = 0;
-    const int onesize = vertex_layout(g_ge.vtype, &tex_off, &col_off, &nrm_off, &pos_off);
+    int wgt_off = -1, tex_off = -1, col_off = -1, nrm_off = -1, pos_off = 0;
+    const int onesize = vertex_layout(g_ge.vtype, &wgt_off, &tex_off, &col_off, &nrm_off, &pos_off);
     if (!onesize) { g_unsupported += count; return; }
     const int stride = onesize * (int)VT_MORPHS(g_ge.vtype);
 
@@ -715,7 +780,7 @@ static void draw_prim(uint32_t type, uint32_t count) {
         else if (isz == 2) idx = psp_read16(g_ge.iaddr + n * 2);
         else if (isz == 4) idx = psp_read32(g_ge.iaddr + n * 4);
         if (!read_vertex(g_ge.vaddr + idx * (uint32_t)stride, g_ge.vtype, onesize,
-                         tex_off, col_off, nrm_off, pos_off, &v[n])) break;
+                         wgt_off, tex_off, col_off, nrm_off, pos_off, &v[n])) break;
     }
     /* The GE leaves its read pointer after what a primitive consumed, so the
      * next PRIM continues from there without a new VADDR (or IADDR). */
@@ -759,6 +824,36 @@ static uint32_t fb_vram(void) { return PSP_VRAM_BASE | (g_ge.fbp & (PSP_VRAM_SIZ
  * intermediate state while the CPU is still writing, and without a bound a
  * malformed or partially-written list hangs the host with no diagnostic. */
 static void walk_list(ge_queue *q);
+
+/* TRXKICK: a copy of TRXSIZE's width x height pixels of bpp bytes, from the
+ * source buffer's (x, y) to the destination's, row by row (PPSSPP's
+ * DoBlockTransfer): base addresses 16-byte aligned with the high byte from
+ * the width command, strides in pixels (multiples of 8, over 1024 counts as
+ * 0). The destination rows are reported as written, so a GPU backend re-reads
+ * them. shortcut: a row past the end of RAM or VRAM is skipped; PPSSPP wraps
+ * it through VRAM's mirrors, which psprecomp doesn't map. shortcut: a row
+ * overlapping itself is memmoved; the GE copies it in 16-byte blocks with
+ * other results (PPSSPP's BlockTransferOverlappingRow), port it if a game
+ * scrolls in place. */
+static void block_transfer(uint32_t bpp) {
+    const uint32_t sbase = (g_trx[0] & 0xFFFFF0u) | (g_trx[1] & 0xFF0000u) << 8;
+    const uint32_t dbase = (g_trx[2] & 0xFFFFF0u) | (g_trx[3] & 0xFF0000u) << 8;
+    const uint32_t sw = (g_trx[1] & 0x7F8u) > 0x400 ? 0 : g_trx[1] & 0x7F8u;
+    const uint32_t dw = (g_trx[3] & 0x7F8u) > 0x400 ? 0 : g_trx[3] & 0x7F8u;
+    const uint32_t sx = g_trx[4] & 0x3FF, sy = (g_trx[4] >> 10) & 0x3FF;
+    const uint32_t dx = g_trx[5] & 0x3FF, dy = (g_trx[5] >> 10) & 0x3FF;
+    const uint32_t w = (g_trx[7] & 0x3FF) + 1, h = ((g_trx[7] >> 10) & 0x3FF) + 1, row = w * bpp;
+    for (uint32_t y = 0; y < h; y++) {
+        const uint32_t from = sbase + ((sy + y) * sw + sx) * bpp, to = dbase + ((dy + y) * dw + dx) * bpp;
+        const uint8_t *src = psp_mem_ptr(from, row);
+        uint8_t *dst = psp_mem_ptr(to, row);
+        if (!src || !dst) { g_ge.transfer_rows_skipped++; continue; }
+        psp_render_vram_access(from, row, 0);
+        memmove(dst, src, row);
+        psp_render_vram_access(to, row, 1);
+    }
+    g_ge.transfers++;
+}
 
 /* The GE's own VRAM traffic (framebuffer, depth, textures) is not the CPU's. */
 static void run_list(ge_queue *q) {
@@ -998,6 +1093,25 @@ static void walk_list(ge_queue *q) {
                 g_ds.dither_matrix[(cmd - GE_DITH0) * 4 + x] = (int8_t)(((int)((arg >> (x * 4)) & 0xF) ^ 8) - 8);
             break;
 
+        case GE_CTE:   g_ds.ctest = arg & 1; break;
+        case GE_CTST:  g_ds.ctest_func = (int)(arg & 3); break;
+        case GE_CREF:  g_ds.ctest_ref = arg & 0xFFFFFF; break;
+        case GE_CMSK:  g_ds.ctest_mask = arg & 0xFFFFFF; break;
+        case GE_STE:   g_ds.stest = arg & 1; break;
+        case GE_STST:
+            g_ds.stest_func = (int)(arg & 7);
+            g_ds.stest_ref = (int)((arg >> 8) & 0xFF);
+            g_ds.stest_mask = (int)((arg >> 16) & 0xFF);
+            break;
+        case GE_SOP:
+            g_ds.sop_fail = (int)(arg & 7);
+            g_ds.sop_zfail = (int)((arg >> 8) & 7);
+            g_ds.sop_zpass = (int)((arg >> 16) & 7);
+            break;
+        case GE_LOE:   g_ds.logic = arg & 1; break;
+        case GE_LOP:   g_ds.logic_op = (int)(arg & 0xF); break;
+        case GE_PMSKC: g_ds.write_mask = (g_ds.write_mask & 0xFF000000u) | (arg & 0xFFFFFF); break;
+        case GE_PMSKA: g_ds.write_mask = (g_ds.write_mask & 0x00FFFFFFu) | (arg & 0xFF) << 24; break;
         case GE_ATST:
             g_ds.atest_func = (int)(arg & 7);
             g_ds.atest_ref = (int)((arg >> 8) & 0xFF);
@@ -1010,6 +1124,19 @@ static void walk_list(ge_queue *q) {
             break;
         case GE_SFIX:  g_ds.blend_sfix = arg; break;
         case GE_DFIX:  g_ds.blend_dfix = arg; break;
+
+        case GE_TRXSBP: case GE_TRXSBW: case GE_TRXDBP: case GE_TRXDBW:
+            g_trx[cmd - GE_TRXSBP] = arg;
+            break;
+        case GE_TRXPOS: case GE_TRXDPOS: case GE_TRXSIZE:
+            g_trx[4 + cmd - GE_TRXPOS] = arg;
+            break;
+        case GE_TRXKICK: block_transfer(arg & 1 ? 4u : 2u); break;
+        case GE_BOFS:  g_bone_at = arg & 0x7F; break;
+        case GE_BONE:                       /* past the last matrix: counted on, not stored */
+            if (g_bone_at < 96) g_bone[g_bone_at] = f24(arg);
+            g_bone_at++;
+            break;
 
         case GE_VADDR: g_ge.vaddr = ge_addr(q, arg & 0xFFFFFF); break;
         case GE_IADDR: g_ge.iaddr = ge_addr(q, arg & 0xFFFFFF); break;

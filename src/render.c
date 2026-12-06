@@ -346,8 +346,11 @@ static void sw_target(uint32_t addr, uint32_t stride, int fmt) {
     g_fb_fmt = fmt;
 }
 
+/* 565 has no alpha: blending reads it as 0 (PPSSPP's GetPixelColor). */
 static uint32_t fb_read(uint32_t at) {
-    return g_fb_fmt == 3 ? psp_read32(at) : psp_color_expand(psp_read16(at), g_fb_fmt);
+    if (g_fb_fmt == 3) return psp_read32(at);
+    const uint32_t c = psp_color_expand(psp_read16(at), g_fb_fmt);
+    return g_fb_fmt == 0 ? c & 0x00FFFFFFu : c;
 }
 
 static int depth_pass(int func, int z, int d) {
@@ -361,6 +364,66 @@ static int depth_pass(int func, int z, int d) {
     case 6:  return z > d;
     default: return z >= d;
     }
+}
+
+/* The stencil as the GE reads it from a pixel (expanded to 8888): 565 has
+ * none and reads 0; 5551's one bit reads 0 or 255; 4444's four bits n * 17. */
+static uint32_t stencil_of(uint32_t d) { return g_fb_fmt == 0 ? 0 : A(d); }
+
+/* SOP's operations on stencil s, per framebuffer format (PPSSPP's
+ * ApplyStencilOp): 4444 steps by 16, 5551 has only 0 and 255; 6 and 7 keep. */
+static uint32_t stencil_op(int op, uint32_t ref, uint32_t s) {
+    switch (op) {
+    case 1: return 0;
+    case 2: return ref;
+    case 3: return ~s & 0xFF;
+    case 4: return g_fb_fmt == 3 ? (s < 0xFF ? s + 1 : s) : g_fb_fmt == 2 ? (s < 0xF0 ? s + 0x10 : s)
+                 : g_fb_fmt == 1 ? 0xFF : s;
+    case 5: return g_fb_fmt == 3 ? (s ? s - 1 : s) : g_fb_fmt == 2 ? (s >= 0x10 ? s - 0x10 : s)
+                 : g_fb_fmt == 1 ? 0 : s;
+    default: return s;
+    }
+}
+
+/* LOP on RGB, old the framebuffer's colour; alpha (the stencil) is new's. */
+static uint32_t logic_op(int op, uint32_t old, uint32_t c) {
+    uint32_t r;
+    switch (op) {
+    case 0:  r = 0; break;                      /* clear */
+    case 1:  r = c & old; break;                /* and */
+    case 2:  r = c & ~old; break;               /* and reverse */
+    case 4:  r = ~c & old; break;               /* and inverted */
+    case 5:  r = old; break;                    /* noop */
+    case 6:  r = c ^ old; break;                /* xor */
+    case 7:  r = c | old; break;                /* or */
+    case 8:  r = ~(c | old); break;             /* nor */
+    case 9:  r = ~(c ^ old); break;             /* equiv */
+    case 10: r = ~old; break;                   /* inverted */
+    case 11: r = c | ~old; break;               /* or reverse */
+    case 12: r = ~c; break;                     /* copy inverted */
+    case 13: r = ~c | old; break;               /* or inverted */
+    case 14: r = ~(c & old); break;             /* nand */
+    case 15: r = 0xFFFFFFFFu; break;            /* set */
+    default: r = c; break;                      /* 3: copy */
+    }
+    return (r & 0x00FFFFFFu) | (c & 0xFF000000u);
+}
+
+/* c written over the pixel at `at`, keeping the bits `mask` (8888 bits, as
+ * PMSKC/PMSKA) has set; for 16-bit buffers the mask is cut to the format's
+ * bits the way a colour is. */
+static void fb_write(uint32_t at, uint32_t c, uint32_t mask) {
+    if (g_fb_fmt == 3) {
+        if (mask) c = (c & ~mask) | (psp_read32(at) & mask);
+        psp_write32(at, c);
+        return;
+    }
+    uint32_t p = color_pack(c, g_fb_fmt);
+    if (mask) {
+        const uint32_t m = color_pack(mask, g_fb_fmt);
+        p = (p & ~m) | (psp_read16(at) & m);
+    }
+    psp_write16(at, (uint16_t)p);
 }
 
 /* One fragment through the pipeline. `c` is the interpolated vertex colour,
@@ -387,11 +450,12 @@ static void fragment(const psp_draw_state *st, int x, int y, uint32_t c, float u
         if (st->clear_depth && have_z) psp_write16(zat, (uint16_t)z);
         c = add_rgb(c, dither);
         if (!st->clear_color && !st->clear_alpha) return;
-        if (!st->clear_color || !st->clear_alpha) {
-            uint32_t d = fb_read(at);
-            c = st->clear_color ? (c & 0x00FFFFFFu) | (d & 0xFF000000u)
-                                : (d & 0x00FFFFFFu) | (c & 0xFF000000u);
-        }
+        /* What a clear leaves out is kept, as the write mask keeps its bits;
+         * 565 has no alpha to clear. */
+        const uint32_t keep = (st->clear_color ? 0u : 0x00FFFFFFu) | (st->clear_alpha && g_fb_fmt ? 0u : 0xFF000000u);
+        fb_write(at, c, st->write_mask | keep);
+        g_pixels++;
+        return;
     } else {
         if (st->tex_enable) {
             uint32_t t;
@@ -414,23 +478,48 @@ static void fragment(const psp_draw_state *st, int x, int y, uint32_t c, float u
                      ((int)G(c) * f + (int)G(fc) * (255 - f) + 255) / 256,
                      ((int)B(c) * f + (int)B(fc) * (255 - f) + 255) / 256, (int)A(c));
         }
-        if (st->ztest && have_z) {
-            if (!depth_pass(st->zfunc, z, psp_read16(zat))) return;
-            if (st->zwrite) psp_write16(zat, (uint16_t)z);
+        if (st->ctest && st->ctest_func != 1) {
+            const uint32_t m = st->ctest_mask, rgb = c & m, ref = st->ctest_ref & m;
+            if (st->ctest_func == 0 || (st->ctest_func == 2 && rgb != ref) || (st->ctest_func == 3 && rgb == ref)) return;
         }
         const uint32_t d = fb_read(at);
+        /* The framebuffer's alpha byte is the stencil buffer. With the stencil
+         * test off a draw leaves it alone (one game blends sprites with 1 -
+         * destination alpha and relies on it staying as cleared); with it on,
+         * SOP's result is written, even when the stencil or depth test fails. */
+        uint32_t sten = stencil_of(d), keep = st->write_mask | 0xFF000000u;
+        const int zok = !(st->ztest && have_z) || depth_pass(st->zfunc, z, psp_read16(zat));
+        if (st->stest) {
+            const int m = st->stest_mask, ref = st->stest_ref & m, s = (int)sten & m;
+            int pass;
+            switch (st->stest_func) {               /* the reference on the left */
+            case 0: pass = 0; break;
+            case 2: pass = ref == s; break;
+            case 3: pass = ref != s; break;
+            case 4: pass = ref < s; break;
+            case 5: pass = ref <= s; break;
+            case 6: pass = ref > s; break;
+            case 7: pass = ref >= s; break;
+            default: pass = 1; break;
+            }
+            keep = st->write_mask;
+            if (!pass || !zok) {
+                sten = stencil_op(pass ? st->sop_zfail : st->sop_fail, (uint32_t)st->stest_ref, sten);
+                fb_write(at, (d & 0x00FFFFFFu) | sten << 24, keep | 0x00FFFFFFu);
+                return;
+            }
+            sten = stencil_op(st->sop_zpass, (uint32_t)st->stest_ref, sten);
+        } else if (!zok) {
+            return;
+        }
+        if (st->ztest && have_z && st->zwrite) psp_write16(zat, (uint16_t)z);
         c = st->blend ? blend(st, c, d, dither) : add_rgb(c, dither);
-        /* The framebuffer's alpha byte is the stencil buffer on hardware, and
-         * with the stencil test off a draw leaves it alone: only clears write
-         * it. Persona blends sprites with 1 - destination alpha and relies on
-         * it staying as cleared; written, every sprite got a black box.
-         * ponytail: no stencil test, so this is always the stencil-off case. */
-        c = (c & 0x00FFFFFFu) | (d & 0xFF000000u);
+        c = (c & 0x00FFFFFFu) | sten << 24;
+        if (st->logic) c = logic_op(st->logic_op, d, c);
+        fb_write(at, c, keep);
+        g_pixels++;
+        return;
     }
-
-    if (bytes == 4) psp_write32(at, c);
-    else            psp_write16(at, (uint16_t)color_pack(c, g_fb_fmt));
-    g_pixels++;
 }
 
 /* Positions are 12.4 (render.h). A pixel's sample point is 7/16 into it, as

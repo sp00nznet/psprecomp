@@ -245,6 +245,50 @@ static void test_transformed_quad(void) {
     CHECK(pixel(300, 64) == EMPTY, "top edge is at y=68: 0x%08X", pixel(300, 64));
 }
 
+/* Skinning: two float weights per vertex and two bone matrices, one moving
+ * x by +0.25 (60 pixels), the other by -0.25. All weight on the first moves
+ * the square right; half on each leaves it where it was. */
+static void test_skinning(void) {
+    for (int pass = 0; pass < 2; pass++) {
+        psp_ge_reset();
+        clear_fb();
+        g_pc = 0;
+        cmd(0x10, (VERTS >> 8) & 0xFF0000);
+        cmd(0x9C, FB & 0xFFFFFF);
+        cmd(0x9D, ((FB >> 8) & 0xFF0000) | 480);
+        cmd(0x12, (3u << 9) | (1u << 14) | (7u << 2) | (3u << 7));   /* 2 float weights, 8888, float xyz */
+        cmd(0x01, VERTS & 0xFFFFFF);
+        fcmd(0x42, 240.0f);  fcmd(0x43, -136.0f);
+        fcmd(0x45, 2048.0f); fcmd(0x46, 2048.0f);
+        cmd(0x4C, (2048 - 240) << 4);
+        cmd(0x4D, (2048 - 136) << 4);
+        cmd(0x2A, 0);                               /* BOFS */
+        for (int b = 0; b < 2; b++) {
+            const float m[12] = { 1, 0, 0,  0, 1, 0,  0, 0, 1,  b ? -0.25f : 0.25f, 0, 0 };
+            for (int k = 0; k < 12; k++) fcmd(0x2B, m[k]);
+        }
+        const float w0 = pass ? 0.5f : 1.0f, w1 = pass ? 0.5f : 0.0f;
+        const float corner[2][2] = { { -0.5f, 0.5f }, { 0.5f, -0.5f } };
+        for (int i = 0; i < 2; i++) {
+            const uint32_t a = VERTS + (uint32_t)i * 24;  /* w0 w1 (8) colour (4) x y z (12) */
+            psp_write32(a, fbits(w0));
+            psp_write32(a + 4, fbits(w1));
+            psp_write32(a + 8, 0xFFFFFFFFu);
+            psp_write32(a + 12, fbits(corner[i][0]));
+            psp_write32(a + 16, fbits(corner[i][1]));
+            psp_write32(a + 20, 0);
+        }
+        cmd(0x04, (6u << 16) | 2);
+        end_list();
+        if (!pass)
+            CHECK(pixel(400, 136) == 0xFFFFFFFFu && pixel(150, 136) == EMPTY,
+                  "one bone moves it to 180..420: 0x%08X 0x%08X", pixel(400, 136), pixel(150, 136));
+        else
+            CHECK(pixel(150, 136) == 0xFFFFFFFFu && pixel(400, 136) == EMPTY,
+                  "half and half leaves it at 120..360: 0x%08X 0x%08X", pixel(150, 136), pixel(400, 136));
+    }
+}
+
 /* A floor triangle that runs from in front of the eye to behind it. The GE cuts
  * it at the near plane and draws the part in front; dropped whole, the floor
  * under a first-person camera showed black blocks. Perspective with near 1,
@@ -743,6 +787,146 @@ static void test_alpha_test_and_blend(void) {
     int r = (int)(c & 0xFF), b = (int)((c >> 16) & 0xFF), g = (int)((c >> 8) & 0xFF);
     CHECK(r >= 126 && r <= 130 && b >= 125 && b <= 129 && g == 0,
           "half red over blue blends to ~(128,0,127): 0x%08X", c);
+}
+
+/* One untextured sprite from (x0, 0) to (x1, 1) in colour c, with the
+ * commands already in the list. */
+static void flat_sprite(int x0, int x1, uint32_t c) {
+    vertex(0, x0, 0, c);
+    vertex(1, x1, 1, c);
+    cmd(0x04, (6u << 16) | 2);
+    end_list();
+}
+
+static void fill_row(uint32_t c) {
+    for (int x = 0; x < 8; x++) psp_write32(FB + (uint32_t)x * 4, c);
+}
+
+/* The colour test, the stencil test and its operations, logic ops and the
+ * write masks, in PPSSPP's order: colour test after fog, stencil around the
+ * depth test, then blend and dither, the logic op, and the masks last. */
+static void test_pixel_ops(void) {
+    /* PMSKC keeps the bits it sets: here red stays as it was. */
+    psp_ge_reset();
+    fill_row(0xFF102030u);
+    begin_list();
+    cmd(0xE8, 0x0000FF);
+    flat_sprite(0, 2, 0xFFAABBCCu);
+    CHECK(pixel(0, 0) == 0xFFAABB30u, "write mask keeps red: 0x%08X", pixel(0, 0));
+
+    /* Colour test EQUAL on red: the red sprite draws, the green one doesn't. */
+    psp_ge_reset();
+    fill_row(EMPTY);
+    begin_list();
+    cmd(0x27, 1);                                  /* CTE */
+    cmd(0xD8, 2);                                  /* CTST equal */
+    cmd(0xD9, 0x0000FF);                           /* CREF */
+    cmd(0xDA, 0x0000FF);                           /* CMSK: red only */
+    vertex(0, 0, 0, 0xFF0000FFu);
+    vertex(1, 1, 1, 0xFF0000FFu);
+    vertex(2, 1, 0, 0xFF00FF00u);
+    vertex(3, 2, 1, 0xFF00FF00u);
+    cmd(0x04, (6u << 16) | 4);
+    end_list();
+    CHECK(pixel(0, 0) == 0xFF0000FFu && pixel(1, 0) == EMPTY, "colour test: 0x%08X 0x%08X", pixel(0, 0), pixel(1, 0));
+
+    /* Logic op XOR on RGB; alpha (the stencil) stays. */
+    psp_ge_reset();
+    fill_row(0xFF0F0F0Fu);
+    begin_list();
+    cmd(0x28, 1);                                  /* LOE */
+    cmd(0xE6, 6);                                  /* LOP xor */
+    flat_sprite(0, 1, 0xFFFFFFFFu);
+    CHECK(pixel(0, 0) == 0xFFF0F0F0u, "logic op xor: 0x%08X", pixel(0, 0));
+
+    /* Stencil: REPLACE 0x80 where a sprite passes, then draw red only where
+     * the stencil equals 0x80, then INCR where the test fails. */
+    psp_ge_reset();
+    fill_row(0);
+    begin_list();
+    cmd(0x24, 1);                                  /* STE */
+    cmd(0xDC, (0xFFu << 16) | (0x80u << 8) | 1);   /* STST always, ref 0x80 */
+    cmd(0xDD, 2u << 16);                           /* SOP zpass replace */
+    flat_sprite(0, 2, 0xFFFFFFFFu);
+    CHECK(pixel(0, 0) == 0x80FFFFFFu && pixel(2, 0) == 0, "stencil replace on pass: 0x%08X", pixel(0, 0));
+    begin_list();
+    cmd(0x24, 1);
+    cmd(0xDC, (0xFFu << 16) | (0x80u << 8) | 2);   /* STST equal 0x80 */
+    cmd(0xDD, 4);                                  /* SOP fail incr */
+    flat_sprite(0, 4, 0xFF0000FFu);
+    CHECK(pixel(1, 0) == 0x800000FFu, "drawn where the stencil is 0x80: 0x%08X", pixel(1, 0));
+    CHECK(pixel(3, 0) == 0x01000000u, "elsewhere only the stencil steps: 0x%08X", pixel(3, 0));
+
+    /* PMSKA masks the stencil a REPLACE writes: the low nibble stays. */
+    psp_ge_reset();
+    fill_row(0x05000000u);
+    begin_list();
+    cmd(0x24, 1);
+    cmd(0xDC, (0xFFu << 16) | (0xFFu << 8) | 1);
+    cmd(0xDD, 2u << 16);
+    cmd(0xE9, 0x0F);                               /* PMSKA */
+    flat_sprite(0, 1, 0xFF000000u);
+    CHECK(pixel(0, 0) == 0xF5000000u, "stencil write mask: 0x%08X", pixel(0, 0));
+
+    /* A clear writes through the masks too. */
+    psp_ge_reset();
+    fill_row(0x11223344u);
+    begin_list();
+    cmd(0xD3, 1u | 1u << 8 | 1u << 9);             /* CLEAR colour and alpha */
+    cmd(0xE8, 0xFF0000);                           /* keep blue */
+    flat_sprite(0, 1, 0x88776655u);
+    CHECK(pixel(0, 0) == 0x88226655u, "a masked clear: 0x%08X", pixel(0, 0));
+
+    /* 4444: the stencil is the top nibble read as n * 17, INCR steps it by
+     * 16, and PMSKC's red byte keeps red's four bits. */
+    psp_ge_reset();
+    psp_write16(FB, 0x1000);
+    begin_list();
+    cmd(0xD2, 2);                                  /* PSM 4444 */
+    cmd(0x24, 1);
+    cmd(0xDC, (0xFFu << 16) | 1);
+    cmd(0xDD, 4u << 16);                           /* SOP zpass incr */
+    cmd(0xE8, 0x0000FF);
+    flat_sprite(0, 1, 0xFFFFFFFFu);
+    CHECK(psp_read16(FB) == 0x2FF0, "4444 stencil incr and mask: 0x%04X", psp_read16(FB));
+}
+
+/* TRXKICK copies a block of pixels between buffers: base, stride (pixels),
+ * position and size, 32 or 16 bits a pixel; overlapping rows copy as if
+ * through a temporary. */
+static void trx(uint32_t src, int sstride, int sx, int sy, uint32_t dst, int dstride, int dx, int dy,
+                int w, int h, int bits32) {
+    psp_ge_reset();
+    begin_list();
+    cmd(0xB2, src & 0xFFFFF0u);
+    cmd(0xB3, ((src >> 8) & 0xFF0000u) | (uint32_t)sstride);
+    cmd(0xB4, dst & 0xFFFFF0u);
+    cmd(0xB5, ((dst >> 8) & 0xFF0000u) | (uint32_t)dstride);
+    cmd(0xEB, (uint32_t)(sy << 10 | sx));
+    cmd(0xEC, (uint32_t)(dy << 10 | dx));
+    cmd(0xEE, (uint32_t)((h - 1) << 10 | (w - 1)));
+    cmd(0xEA, bits32 ? 1 : 0);
+    end_list();
+}
+
+static void test_block_transfer(void) {
+    clear_fb();
+    for (int y = 0; y < 2; y++)
+        for (int x = 0; x < 4; x++) psp_write32(FB + (uint32_t)(y * 480 + x) * 4, 0xFF000000u | (uint32_t)(y * 16 + x));
+    trx(FB, 480, 0, 0, FB, 480, 10, 5, 4, 2, 1);
+    CHECK(pixel(10, 5) == 0xFF000000u && pixel(13, 6) == 0xFF000013u && pixel(14, 6) == EMPTY,
+          "32-bit block to (10,5): 0x%08X 0x%08X 0x%08X", pixel(10, 5), pixel(13, 6), pixel(14, 6));
+
+    /* From RAM, 16 bits a pixel, stride 8. */
+    for (int i = 0; i < 16; i++) psp_write16(TEX + (uint32_t)i * 2, (uint16_t)(0x100 + i));
+    trx(TEX, 8, 2, 1, FB + 0x10000, 64, 0, 0, 3, 1, 0);
+    CHECK(psp_read16(FB + 0x10000) == 0x10A && psp_read16(FB + 0x10004) == 0x10C,
+          "16-bit block from RAM: 0x%04X 0x%04X", psp_read16(FB + 0x10000), psp_read16(FB + 0x10004));
+
+    /* Overlapping: a row moved one pixel right keeps its values. */
+    trx(FB, 480, 0, 0, FB, 480, 1, 0, 4, 1, 1);
+    CHECK(pixel(1, 0) == 0xFF000000u && pixel(4, 0) == 0xFF000003u, "overlapping copy: 0x%08X 0x%08X",
+          pixel(1, 0), pixel(4, 0));
 }
 
 static void test_clear_mode_and_scissor(void) {
@@ -1256,6 +1440,7 @@ int main(void) {
     test_winding();
     test_clipping();
     test_transformed_quad();
+    test_skinning();
     test_near_clip();
     test_sprite_behind();
     test_perspective_texture();
@@ -1266,6 +1451,8 @@ int main(void) {
     test_clut4_swizzled();
     test_alpha_test_and_blend();
     test_clear_mode_and_scissor();
+    test_pixel_ops();
+    test_block_transfer();
     test_dxt1();
     test_depth();
     test_samples_at_pixel_centres();
