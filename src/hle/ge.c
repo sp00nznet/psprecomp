@@ -163,7 +163,7 @@
 #define GE_TRXSIZE      0xEE
 
 #define MAX_QUEUES 8
-#define GE_STACK   8
+#define GE_STACK   32         /* PPSSPP's per-list call stack */
 
 /* Primitive types, from the PRIM argument's type field. */
 static const char *const PRIM_NAME[8] = {
@@ -189,20 +189,19 @@ typedef struct {
 
 /* sceGeSetCallback's slots (PPSSPP's sceGe: 16), and the callbacks raised by
  * SIGNAL and FINISH, waiting for the next interrupt delivery (intrman.c):
- * func(token, arg, address after the END). */
+ * func(token, arg, address after the END). The slot is read at delivery, as
+ * the interrupt's handler is: one unset in between runs nothing. */
 static struct { uint32_t sig_func, sig_arg, fin_func, fin_arg; int used; } g_cb[16];
-static struct { uint32_t func, a0, a1, a2; } g_pend[64];
+static struct { int cbid, finish; uint32_t token, next; } g_pend[64];
 static int g_npend;
 
 static void raise_cb(const ge_queue *q, int finish, uint32_t token, uint32_t next) {
     if (q->cbid < 0 || q->cbid >= 16 || !g_cb[q->cbid].used) return;
-    const uint32_t func = finish ? g_cb[q->cbid].fin_func : g_cb[q->cbid].sig_func;
-    const uint32_t arg  = finish ? g_cb[q->cbid].fin_arg : g_cb[q->cbid].sig_arg;
-    if (!func || g_npend == (int)(sizeof g_pend / sizeof g_pend[0])) return;
-    g_pend[g_npend].func = func;
-    g_pend[g_npend].a0 = token & 0xFFFF;
-    g_pend[g_npend].a1 = arg;
-    g_pend[g_npend++].a2 = next;
+    if (g_npend == (int)(sizeof g_pend / sizeof g_pend[0])) return;
+    g_pend[g_npend].cbid = q->cbid;
+    g_pend[g_npend].finish = finish;
+    g_pend[g_npend].token = token & 0xFFFF;
+    g_pend[g_npend++].next = next;
 }
 
 static ge_queue g_queue[MAX_QUEUES];
@@ -630,15 +629,16 @@ static void morph_color16(uint32_t c, int fmt, float w, float col[4]) {
  * as is -- and mode 2 (environment, or shade, mapping) takes each of
  * TEXSHADELS' two lights' (N.L + 1) / 2 with the world normal, the light's
  * position used as a direction whatever its type. RNORM reverses the normal
- * in both. UV scale and offset don't apply. A vertex without a normal has a
- * zero one here. */
+ * in both. UV scale and offset don't apply. A vertex without a normal uses
+ * (0, 0, 1), as PPSSPP's vertex shaders and this file's lighting do (its
+ * software renderer reuses the last normal read instead). */
 static void uv_gen(const float p[3], const float n[3], int has_nrm, float raw_u, float raw_v, psp_vertex *out) {
     const float sign = g_lt.rnorm ? -1.0f : 1.0f;
     if (g_xf.uvgen == 1) {
         float src[4] = { p[0], p[1], p[2], 1.0f };
         if (g_xf.uvproj == 1) { src[0] = raw_u; src[1] = raw_v; src[2] = 0; }
         else if (g_xf.uvproj >= 2) {
-            for (int k = 0; k < 3; k++) src[k] = has_nrm ? sign * n[k] : 0.0f;
+            for (int k = 0; k < 3; k++) src[k] = has_nrm ? sign * n[k] : (k == 2 ? 1.0f : 0.0f);
             if (g_xf.uvproj == 2) norm3(src);
         }
         const float *M = g_xf.tgen;
@@ -1004,11 +1004,18 @@ static void spline_weights(int n, int type, int tess, patch_weight *w) {
  * With normals or lighting the normal is the cross of the two derivatives,
  * reversed by PFACE. shortcut: through-mode patches are counted, not drawn. */
 static void draw_patch(int spline, uint32_t arg) {
-    enum { MAXV = 65536 };
-    static float cp_pos[MAXV][3], cp_uv[MAXV][2], cp_col[MAXV][4];
-    static psp_vertex grid[MAXV], out[6 * 2048];
-    static patch_weight wu[MAXV], wv[MAXV];
+    enum { MAXV = 65536, MAXOUT = 6 * 2048 };
+    /* About 13 MB, allocated on the first patch: most games never send one. */
+    static struct {
+        float cp_pos[MAXV][3], cp_uv[MAXV][2], cp_col[MAXV][4];
+        psp_vertex grid[MAXV], out[MAXOUT];
+        patch_weight wu[MAXV], wv[MAXV];
+    } *pb;
     const int nu = (int)(arg & 0xFF), nv = (int)((arg >> 8) & 0xFF), count = nu * nv;
+    if (!pb && !(pb = malloc(sizeof *pb))) { g_unsupported += (uint64_t)count; return; }
+    float (*cp_pos)[3] = pb->cp_pos, (*cp_uv)[2] = pb->cp_uv, (*cp_col)[4] = pb->cp_col;
+    psp_vertex *grid = pb->grid, *out = pb->out;
+    patch_weight *wu = pb->wu, *wv = pb->wv;
     static const int ISZ[4] = { 0, 1, 2, 4 };
     const int isz = ISZ[VT_INDEX(g_ge.vtype)];
     int wgt_off = -1, tex_off = -1, col_off = -1, nrm_off = -1, pos_off = 0;
@@ -1049,8 +1056,13 @@ static void draw_patch(int spline, uint32_t arg) {
         if (tu < 1) tu = 1;
         if (tv < 1) tv = 1;
         const int npu = spline ? nu - 3 : (nu - 1) / 3, npv = spline ? nv - 3 : (nv - 1) / 3;
-        if (spline) while ((npu * tu + 1) * (npv * tv + 1) > MAXV) { tu--; tv--; }
-        else        while ((tu + 1) * (tv + 1) * npu * npv > MAXV) { tu--; tv--; }
+        /* Both lowered together, as PPSSPP does, but neither below 1 (PPSSPP's
+         * can go to 0 or below); 1 x 1 always fits (at most 253 x 253 spline
+         * or 84 x 84 x 4 Bezier vertices). */
+        while ((spline ? (npu * tu + 1) * (npv * tv + 1) : (tu + 1) * (tv + 1) * npu * npv) > MAXV) {
+            if (tu > 1) tu--;
+            if (tv > 1) tv--;
+        }
         if (spline) {
             spline_weights(npu, (int)((arg >> 16) & 3), tu, wu);
             spline_weights(npv, (int)((arg >> 18) & 3), tv, wv);
@@ -1135,7 +1147,7 @@ static void draw_patch(int spline, uint32_t arg) {
                     const int ix[6] = { i0, i2, i0 + 1, i0 + 1, i2, i2 + 1 };
                     const int lx[6] = { i0, i2, i0 + 1, i2 + 1, i0 + 1, i2 };
                     for (int k = 0; k < 6; k++) out[n++] = grid[prim == PSP_PRIM_LINES ? lx[k] : ix[k]];
-                    if (n == (int)(sizeof out / sizeof out[0])) { submit(prim, out, n, first); n = 0; }
+                    if (n == MAXOUT) { submit(prim, out, n, first); n = 0; }
                 }
         }
         if (n) submit(prim, out, n, first);
@@ -1149,9 +1161,9 @@ static void draw_patch(int spline, uint32_t arg) {
  * SUSPEND and CONTINUE raise the signal callback; PAUSE raises it at FINISH
  * instead of the finish callback; JUMP, CALL and RET move the list, the R forms
  * from the SIGNAL's own address, the O forms through BASE and the offset.
+ * SYNC runs nothing; the FINISH after it only clears it (see GE_FINISH).
  * shortcut: lists are never paused or suspended (they run to the end when
- * enqueued), and a SYNC before FINISH finishes normally; model both if a game
- * waits on them. */
+ * enqueued); model that if a game waits on them. */
 static void signal_end(ge_queue *q, uint32_t sig, uint32_t end) {
     const uint32_t beh = (sig >> 16) & 0xFF, token = sig & 0xFFFF;
     uint32_t to = ((token << 16) | (end & 0xFFFF)) & ~3u;
@@ -1190,13 +1202,18 @@ static void signal_end(ge_queue *q, uint32_t sig, uint32_t end) {
  * registers saved around each, as psp_intr_tick does for its handlers. */
 void psp_ge_callbacks(void) {
     for (int i = 0; i < g_npend; i++) {
-        if (!psp_lookup(g_pend[i].func)) { g_ge.callbacks_unresolved++; continue; }
+        const int id = g_pend[i].cbid;
+        if (!g_cb[id].used) continue;
+        const uint32_t func = g_pend[i].finish ? g_cb[id].fin_func : g_cb[id].sig_func;
+        const uint32_t arg  = g_pend[i].finish ? g_cb[id].fin_arg : g_cb[id].sig_arg;
+        if (!func) continue;
+        if (!psp_lookup(func)) { g_ge.callbacks_unresolved++; continue; }
         psp_cpu_state saved = psp_cpu;
-        psp_cpu.r[PSP_REG_A0] = g_pend[i].a0;
-        psp_cpu.r[PSP_REG_A1] = g_pend[i].a1;
-        psp_cpu.r[PSP_REG_A2] = g_pend[i].a2;
+        psp_cpu.r[PSP_REG_A0] = g_pend[i].token;
+        psp_cpu.r[PSP_REG_A1] = arg;
+        psp_cpu.r[PSP_REG_A2] = g_pend[i].next;
         psp_cpu.r[PSP_REG_RA] = 0;
-        psp_call_from_host(g_pend[i].func);
+        psp_call_from_host(func);
         psp_cpu = saved;
         g_ge.callbacks++;
     }
@@ -1350,13 +1367,13 @@ static void walk_list(ge_queue *q) {
         case GE_JUMP:
             q->list = ge_addr(q, arg & 0xFFFFFC);
             break;
-        case GE_CALL:
+        case GE_CALL:                   /* a full stack ignores the call */
             if (q->sp < GE_STACK) {
                 q->stack[q->sp].ret = q->list;
                 q->stack[q->sp].base = q->base;
                 q->stack[q->sp++].offset = q->offset;
+                q->list = ge_addr(q, arg & 0xFFFFFC);
             }
-            q->list = ge_addr(q, arg & 0xFFFFFC);
             break;
         case GE_RET:
             if (q->sp > 0) {
@@ -1379,8 +1396,16 @@ static void walk_list(ge_queue *q) {
                 signal_end(q, psp_read32(q->list - 8), arg);
                 break;
             }
+            /* The END of a FINISH that did not end the list (after SYNC): nothing. */
+            if ((psp_read32(q->list - 8) >> 24) == GE_FINISH) break;
             /* fall through: an END without FINISH ends the list too */
         case GE_FINISH:
+            if (cmd == GE_FINISH && q->signal == 0x08) {
+                /* After a SYNC signal, FINISH only clears it and the list goes
+                 * on (PPSSPP; no callback). Its END is left to the stall check. */
+                q->signal = 0;
+                break;
+            }
             if (cmd == GE_FINISH) {
                 g_ge.finishes++;
                 /* The END that follows, and the address after it, is where the
@@ -1497,6 +1522,7 @@ static void walk_list(ge_queue *q) {
         case GE_TMODE:
             g_tmode = arg;
             g_ds.tex_swizzle = arg & 1;
+            g_ds.clut_per_level = (arg >> 8) & 1;
             g_ds.tex_levels = g_tflt & 4 ? (int)((arg >> 16) & 7) : 0;
             break;
         case GE_TLEVEL:

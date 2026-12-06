@@ -131,24 +131,29 @@ uses them has been compared with PPSSPP's output yet:
   draw's would be and tested against the drawing area grown by a pixel; near and far only
   with CLIPENABLE.
 - **Fog with an infinite or NaN FOG1 or FOG2** (`psp_fog`, `test_fog_inf`).
-- **Signals and callbacks** (`test_ge_signal`): an END after a SIGNAL carries out its
-  behaviour, jump, call and return included. SIGNAL and FINISH raise the callbacks
-  `sceGeSetCallback` registered, which run at the next interrupt delivery, as the
-  sub-interrupt handlers do. Lists are never paused, so a PAUSE signal only swaps FINISH's
-  callback for the signal's.
+- **Signals and callbacks** (`test_ge_signal`, `test_ge_sync`, `test_ge_stack`): an END
+  after a SIGNAL carries out its behaviour, jump, call and return included. SIGNAL and FINISH
+  raise the callbacks `sceGeSetCallback` registered, which run at the next interrupt delivery,
+  as the sub-interrupt handlers do; the slot is read then, so one unset in between runs
+  nothing. After a SYNC signal, FINISH only clears it and the list goes on. CALL nests 32
+  deep (PPSSPP's per-list stack); a call on a full stack is skipped. Lists are never paused,
+  so a PAUSE signal only swaps FINISH's callback for the signal's.
 - **Mip levels** (`test_mip`): TBP, TBW and TSIZE 1-7, TMODE's highest level (with TFLT's mipmap bit), TFLT's blend
   between levels and TEXLEVEL's modes and bias (`psp_tex_select`). In auto mode the texels per
   pixel are taken per primitive, where PPSSPP takes them per 2x2 pixels (the same on flat
-  mappings); slope mode is per pixel on triangles.
+  mappings); slope mode is per pixel on triangles. With TMODE bit 8, a CLUT4 texture's level
+  l reads its CLUT 16 x l entries on (`test_mip_clut4`).
 - **Texture projection and environment mapping** (TMAP, TEXSHADELS, TMATRIX, `test_uv_gen`):
   the texture matrix gives u, v and `psp_vertex.q` from the position, the UVs or the normal, and
   u and v are divided by q at each pixel (sprites per corner); environment mapping takes
-  (N.L + 1) / 2 for two lights.
+  (N.L + 1) / 2 for two lights. A vertex without a normal uses (0, 0, 1). At q = 0 the
+  coordinates are infinite and sample texel (0, 0), as x86 PPSSPP does.
 - **Bezier and spline patches** (BEZIER, SPLINE, PSUB, PPRIM, PFACE, `test_patches`): the
   control points are tessellated in model space with PPSSPP's cubic weights (open or closed
   spline edges), then lit and transformed like any vertex; normals come from the two
-  derivatives when the vertex has one or lighting is on. Through-mode patches are counted, not
-  drawn.
+  derivatives when the vertex has one or lighting is on. Tessellation that would pass 65,536
+  vertices is lowered as PPSSPP does, but never below 1. Through-mode patches are counted,
+  not drawn.
 
 Interface work still open for a GPU backend:
 

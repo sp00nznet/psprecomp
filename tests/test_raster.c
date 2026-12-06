@@ -365,7 +365,72 @@ static void test_ge_signal(void) {
           "signal(0x42, 0x1111, after its END): %X %X %08X", g_cb_a[0][0], g_cb_a[0][1], g_cb_a[0][2]);
     CHECK(g_cb_a[1][0] == 7 && g_cb_a[1][1] == 0x2222 && g_cb_a[1][2] == end,
           "finish(7, 0x2222, after its END): %X %X %08X", g_cb_a[1][0], g_cb_a[1][1], g_cb_a[1][2]);
+    /* A finish raised, then the slot unset before delivery: nothing runs. */
+    g_pc = 0;
+    cmd(0x0F, 8);
+    cmd(0x0C, 0);
+    call(0xAB49E76A, LIST, 0, id, 0);
     call(0x05DB22CE, id, 0, 0, 0);                                  /* sceGeUnsetCallback */
+    psp_intr_tick();
+    CHECK(g_cb_n == 2, "an unset slot's queued callback is dropped: %d", g_cb_n);
+}
+
+/* SIGNAL SYNC, then FINISH: the FINISH only clears the signal (no callback)
+ * and the list goes on to draw the sprite and finish for real. */
+static void test_ge_sync(void) {
+    psp_ge_reset();
+    clear_fb();
+    g_cb_n = 0;
+    const uint32_t CB = 0x08803000u, DATA = VERTS + 0x800;
+    psp_register(CB, ge_cb);
+    psp_write32(DATA, CB);       psp_write32(DATA + 4, 0x1111);
+    psp_write32(DATA + 8, CB);   psp_write32(DATA + 12, 0x2222);
+    const uint32_t id = call(0xA4FC06A4, DATA, 0, 0, 0);            /* sceGeSetCallback */
+    vertex(0, 100, 100, 0xFFFFFFFFu);
+    vertex(1, 120, 120, 0xFFFFFFFFu);
+    begin_list();
+    cmd(0x0E, 0x08u << 16);                                         /* SIGNAL SYNC */
+    cmd(0x0C, 0);
+    cmd(0x0F, 5);                                                   /* FINISH, cleared */
+    cmd(0x0C, 0);
+    cmd(0x04, (6u << 16) | 2);
+    cmd(0x0F, 6);                                                   /* FINISH */
+    cmd(0x0C, 0);
+    call(0xAB49E76A, LIST, 0, id, 0);
+    psp_intr_tick();
+    CHECK(pixel(110, 110) == 0xFFFFFFFFu, "the list goes on after SYNC's FINISH: 0x%08X", pixel(110, 110));
+    CHECK(g_cb_n == 1 && g_cb_a[0][0] == 6, "one finish callback, the second: %d, token %X", g_cb_n, g_cb_a[0][0]);
+    call(0x05DB22CE, id, 0, 0, 0);                                  /* sceGeUnsetCallback */
+}
+
+/* CALL nests 32 deep, as PPSSPP's per-list stack: lists 1..33 each call the
+ * next; list 32 draws the white sprite before its call, list 33 the red one.
+ * The 33rd call finds the stack full and is skipped, so red never draws and
+ * the green sprite after the outermost call draws in its place. */
+static void test_ge_stack(void) {
+    psp_ge_reset();
+    clear_fb();
+    const uint32_t SUBS = LIST + 0x1000;
+    vertex(0, 100, 100, 0xFFFFFFFFu);
+    vertex(1, 120, 120, 0xFFFFFFFFu);
+    vertex(2, 200, 100, 0xFF00FF00u);
+    vertex(3, 220, 120, 0xFF00FF00u);
+    vertex(4, 300, 100, 0xFF0000FFu);
+    vertex(5, 320, 120, 0xFF0000FFu);
+    for (uint32_t k = 1; k <= 33; k++) {
+        const uint32_t at = SUBS + k * 16, next = SUBS + (k + 1) * 16;
+        uint32_t w = 0;
+        if (k == 32 || k == 33) psp_write32(at + 4 * w++, (0x04u << 24) | (6u << 16) | 2);   /* sprite */
+        if (k < 33) psp_write32(at + 4 * w++, (0x0Au << 24) | (next & 0xFFFFFF));          /* CALL */
+        psp_write32(at + 4 * w, 0x0Bu << 24);                                              /* RET */
+    }
+    begin_list();
+    cmd(0x0A, (SUBS + 16) & 0xFFFFFF);
+    cmd(0x04, (6u << 16) | 2);
+    end_list();
+    CHECK(pixel(110, 110) == 0xFFFFFFFFu, "list 32 is reached and draws: 0x%08X", pixel(110, 110));
+    CHECK(pixel(210, 110) == 0xFF00FF00u, "the calls unwind to the first list: 0x%08X", pixel(210, 110));
+    CHECK(pixel(310, 110) == EMPTY, "the 33rd call is skipped: 0x%08X", pixel(310, 110));
 }
 
 /* BBOX and BJUMP: two vertices to the right of the screen fail the box and
@@ -416,12 +481,13 @@ static void test_bbox(void) {
  * normals (0, 0, 1). The texture matrix gives ((u + 1) / 2, (v + 1) / 2)
  * through q = 2, so the whole square shows texel (1, 1); environment mapping takes u from light 0
  * at 60 degrees to the normal ((0.5 + 1) / 2 of the width: texel 1) and v
- * from light 1 facing away (0: texel row 0). */
+ * from light 1 facing away (0: texel row 0). Pass 3 is the texture matrix
+ * with q = 0: s and t are infinite, which samples texel (0, 0). */
 static void test_uv_gen(void) {
     for (int y = 0; y < 2; y++)
         for (int x = 0; x < 2; x++)
             psp_write32(TEX + (uint32_t)(y * 2 + x) * 4, 0xFF000000u | (uint32_t)(0x40 * (y * 2 + x + 1)));
-    for (int mode = 1; mode <= 2; mode++) {
+    for (int mode = 1; mode <= 3; mode++) {
         psp_ge_reset();
         clear_fb();
         g_pc = 0;
@@ -440,10 +506,10 @@ static void test_uv_gen(void) {
         cmd(0xB8, (1u << 8) | 1u);
         cmd(0xC3, 3);
         cmd(0xC9, 3);                                           /* replace */
-        if (mode == 1) {
+        if (mode != 2) {
             cmd(0xC0, 1u | (1u << 8));                          /* texture matrix, from the UVs */
             cmd(0x40, 0);
-            const float m[12] = { 1, 0, 0,  0, 1, 0,  0, 0, 0,  1, 1, 2 };
+            const float m[12] = { 1, 0, 0,  0, 1, 0,  0, 0, 0,  1, 1, mode == 3 ? 0.0f : 2.0f };
             for (int k = 0; k < 12; k++) fcmd(0x41, m[k]);
         } else {
             cmd(0xC0, 2);                                       /* environment map */
@@ -464,7 +530,7 @@ static void test_uv_gen(void) {
         }
         cmd(0x04, (4u << 16) | 4);
         end_list();
-        const uint32_t want = mode == 1 ? 0xFF000100u : 0xFF000080u;
+        const uint32_t want = mode == 1 ? 0xFF000100u : mode == 2 ? 0xFF000080u : 0xFF000040u;
         CHECK(pixel(130, 75) == want && pixel(350, 200) == want && pixel(240, 136) == want,
               "TMAP mode %d: 0x%08X 0x%08X 0x%08X", mode, pixel(130, 75), pixel(350, 200), pixel(240, 136));
     }
@@ -510,6 +576,17 @@ static void test_patches(void) {
               "%s: nothing outside the square: 0x%08X 0x%08X 0x%08X", spline ? "spline" : "Bezier",
               pixel(115, 136), pixel(240, 64), pixel(365, 136));
     }
+    /* PSUB 1 x 127 on a 63 x 63 spline: lowered until it fits 65,536 vertices,
+     * neither side below 1. Lowering both and then raising the 0 back to 1
+     * gave 61 x 7,561 and wrote far past the grid; this crashes if it returns. */
+    psp_ge_reset();
+    g_pc = 0;
+    cmd(0x10, (VERTS >> 8) & 0xFF0000);
+    cmd(0x12, (7u << 2) | (3u << 7));
+    cmd(0x01, VERTS & 0xFFFFFF);
+    cmd(0x36, (127u << 8) | 1u);
+    cmd(0x06, (3u << 16) | (3u << 18) | (63u << 8) | 63u);
+    end_list();
 }
 
 /* A floor triangle that runs from in front of the eye to behind it. The GE cuts
@@ -861,6 +938,38 @@ static void test_mip(void) {
         cmd(0x04, (6u << 16) | 2);
         end_list();
         CHECK(pixel(11, 21) == c[k].want, "%s: 0x%08X", c[k].what, pixel(11, 21));
+    }
+}
+
+/* A mipmapped CLUT4 texture, every texel index 0, drawn at half size (level
+ * 1): CLUT entry 0 is red, 16 green. With TMODE bit 8 level 1 reads 16
+ * entries on (green); without it the levels share the CLUT (red). */
+static void test_mip_clut4(void) {
+    const uint32_t L1 = TEX + 0x1000;
+    for (int i = 0; i < 32; i++) psp_write8(TEX + (uint32_t)i, 0);
+    for (int i = 0; i < 8; i++) psp_write8(L1 + (uint32_t)i, 0);
+    for (int i = 0; i < 32; i++)
+        psp_write32(CLUT + (uint32_t)i * 4, i == 0 ? 0xFF0000FFu : i == 16 ? 0xFF00FF00u : 0xFF000000u);
+    for (int per = 0; per < 2; per++) {
+        psp_ge_reset();
+        clear_fb();
+        begin_tex_list(4, 3, 3, 0);
+        cmd(0xB0, CLUT & 0xFFFFFF);                    /* CBP */
+        cmd(0xB1, (CLUT >> 8) & 0xFF0000);
+        cmd(0xC5, (0xFFu << 8) | 3);                   /* CMODE 8888, mask FF */
+        cmd(0xC4, 4);                                  /* CLOAD 4 blocks = 32 entries */
+        cmd(0xC2, (1u << 16) | ((uint32_t)per << 8));  /* TMODE: one more level, CLUT per level */
+        cmd(0xA1, L1 & 0xFFFFFF);
+        cmd(0xA9, ((L1 >> 8) & 0xFF0000) | 4);
+        cmd(0xB9, (2u << 8) | 2u);                     /* TSIZE1: 4x4 */
+        cmd(0xC6, 4);                                  /* TFLT: mip levels on */
+        cmd(0xC9, (1u << 8) | 3);                      /* TFUNC replace */
+        tvertex(0, 10, 20, 0, 0, 0xFFFFFFFFu);
+        tvertex(1, 14, 24, 8, 8, 0xFFFFFFFFu);
+        cmd(0x04, (6u << 16) | 2);
+        end_list();
+        const uint32_t want = per ? 0xFF00FF00u : 0xFF0000FFu;
+        CHECK(pixel(11, 21) == want, "CLUT4 level 1, %s CLUT: 0x%08X", per ? "its own" : "a shared", pixel(11, 21));
     }
 }
 
@@ -1702,7 +1811,10 @@ int main(void) {
     test_bbox();
     test_fog_inf();
     test_ge_signal();
+    test_ge_stack();
+    test_ge_sync();
     test_mip();
+    test_mip_clut4();
     test_uv_gen();
     test_patches();
     test_near_clip();

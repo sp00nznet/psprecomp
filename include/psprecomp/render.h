@@ -124,6 +124,9 @@ typedef struct {
     int      clut_shift;     /* CMODE bits 2-6 */
     int      clut_mask;      /* CMODE bits 8-15 */
     int      clut_start;     /* CMODE bits 16-20, in units of 16 entries */
+    int      clut_per_level; /* TMODE bit 8: a mipmapped CLUT4 texture's level l
+                                reads 16 * l entries on (PPSSPP's useSharedClut) */
+    int      clut_add;       /* that offset for the level being sampled (render.c) */
     uint32_t clut_cmode;     /* CMODE as written, all 24 bits */
     int      clut_load_bytes;/* bytes the last CLOAD with a nonzero size copied */
     int      clut_max_bytes; /* the most any CLOAD has copied; with the two above,

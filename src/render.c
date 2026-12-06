@@ -18,6 +18,7 @@
 #include "psprecomp/render.h"
 #include "psprecomp/mem.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -130,8 +131,8 @@ static uint32_t tex_offset(const psp_draw_state *st, uint32_t xb, uint32_t y) {
 }
 
 static uint32_t clut_entry(const psp_draw_state *st, uint32_t idx) {
-    uint32_t e = ((idx >> st->clut_shift) & (uint32_t)st->clut_mask) |
-                 ((uint32_t)st->clut_start << 4);
+    uint32_t e = (((idx >> st->clut_shift) & (uint32_t)st->clut_mask) |
+                  ((uint32_t)st->clut_start << 4)) + (uint32_t)st->clut_add;
     if (!st->clut) return 0;
     if (st->clut_fmt == 3) {
         if (e >= 256) return 0;                 /* the CLUT cache is 1 KB */
@@ -261,14 +262,23 @@ static int tex_sel(const psp_draw_state *st, float dudx, float dvdy, float w) {
     return linear | level << 1 | frac << 4;
 }
 
+/* floor(f) as an int. NaN, the infinities (q == 0 under texture projection)
+ * and values past an int give INT_MIN, as x86's conversion does (C leaves
+ * them undefined, and ARM saturates): wrapped or clamped, that is texel 0. */
+static int tex_floor(float f) {
+    if (!(f > -2147483648.0f && f < 2147483648.0f)) return INT_MIN;
+    const int i = (int)f;
+    return f < 0 && (float)i != f ? i - 1 : i;
+}
+
 /* Bilinear: the four texels around (u, v) - 0.5, weighted in 1/16 steps as
  * PPSSPP's software renderer does. At 1:1 the weights are 0 and this is the
  * nearest texel. */
 static uint32_t tex_bilinear(const psp_draw_state *st, float u, float v) {
     const float fu = u - 0.5f, fv = v - 0.5f;
-    const float bu = floorf(fu), bv = floorf(fv);
-    const int x = (int)bu, y = (int)bv;
-    const int wx = (int)((fu - bu) * 16.0f), wy = (int)((fv - bv) * 16.0f);
+    const int x = tex_floor(fu), y = tex_floor(fv);
+    const int wx = x == INT_MIN ? 0 : (int)((fu - floorf(fu)) * 16.0f);
+    const int wy = y == INT_MIN ? 0 : (int)((fv - floorf(fv)) * 16.0f);
     const uint32_t t00 = psp_tex_fetch(st, x, y);
     if (!wx && !wy) return t00;                 /* on a texel centre: 1:1 sprites and UI */
     const uint32_t t10 = psp_tex_fetch(st, x + 1, y);
@@ -283,10 +293,7 @@ static uint32_t tex_bilinear(const psp_draw_state *st, float u, float v) {
 }
 
 static uint32_t tex_nearest(const psp_draw_state *st, float u, float v) {
-    int tx = (int)u, ty = (int)v;
-    if (u < 0 && (float)tx != u) tx--;          /* floor, for negative wraps */
-    if (v < 0 && (float)ty != v) ty--;
-    return psp_tex_fetch(st, tx, ty);
+    return psp_tex_fetch(st, tex_floor(u), tex_floor(v));   /* floor, for negative wraps */
 }
 
 /* Level l of the texture at level 0's (u, v): the level's own address, width
@@ -298,6 +305,7 @@ static uint32_t tex_at_level(const psp_draw_state *st, float u, float v, int l, 
         lv.tex_bw = st->tex_mip_bw[l];
         lv.tex_w = st->tex_mip_w[l];
         lv.tex_h = st->tex_mip_h[l];
+        if (st->clut_per_level && st->tex_fmt == PSP_TPSM_T4) lv.clut_add = 16 * l;
         u = u * (float)lv.tex_w / (float)st->tex_w;
         v = v * (float)lv.tex_h / (float)st->tex_h;
         return linear ? tex_bilinear(&lv, u, v) : tex_nearest(&lv, u, v);
