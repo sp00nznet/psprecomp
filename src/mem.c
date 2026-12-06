@@ -196,6 +196,7 @@ void psp_write_f32(uint32_t addr, float  val) { WRITE_BODY(float)    }
 int psp_mem_write_block(uint32_t addr, const void *src, uint32_t len) {
     void *p = psp_mem_ptr(addr, len);
     if (!p) return -1;
+    note_vram(addr, len, 1);
     memcpy(p, src, len);
     return 0;
 }
@@ -203,6 +204,7 @@ int psp_mem_write_block(uint32_t addr, const void *src, uint32_t len) {
 int psp_mem_read_block(void *dst, uint32_t addr, uint32_t len) {
     void *p = psp_mem_ptr(addr, len);
     if (!p) return -1;
+    note_vram(addr, len, 0);
     memcpy(dst, p, len);
     return 0;
 }

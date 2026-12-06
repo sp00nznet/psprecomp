@@ -98,10 +98,12 @@ What a backend other than software relies on:
 - **State id.** `st->id` changes whenever the draw state differs from the
   previous primitive's (a CLOAD always counts), so equal ids can share a batch
   and a cached pipeline. Matrices are not part of it.
-- **VRAM coherence.** Guest reads and writes of VRAM through `psp_read*` and
-  `psp_write*` reach `vram_access`; the GE's own accesses during a list do not.
-  Host code that writes VRAM through `psp_mem_ptr` calls
-  `psp_render_vram_access()` itself. Not yet covered: the interpreter reading a
+- **VRAM coherence.** Guest reads and writes of VRAM through `psp_read*`,
+  `psp_write*`, `psp_mem_read_block` and `psp_mem_write_block`, and GE block
+  transfers, reach `vram_access` before they happen; the GE's own accesses
+  during a list do not. Host code that writes VRAM through `psp_mem_ptr` calls
+  `psp_render_vram_access()` itself, before the write: a backend may write its
+  own picture into VRAM there first. Not yet covered: the interpreter reading a
   CLUT or texture from VRAM that a GPU backend has drawn into.
 - **Installing one.** `psp_render_use(&backend)` makes a host's backend active;
   `psp_render_select(name)` picks a built-in one.

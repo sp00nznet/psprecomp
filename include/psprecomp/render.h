@@ -205,9 +205,10 @@ typedef struct {
     /* sceDisplaySetFrameBuf: the buffer the PSP now shows. */
     void (*present)(uint32_t addr, uint32_t stride, int fmt);
 
-    /* The CPU is about to read VRAM, or has written it, outside the GE:
-     * `size` bytes at `addr`. A backend that keeps pixels elsewhere
-     * downloads before a read and uploads after a write. May be NULL. */
+    /* The CPU is about to read or write VRAM outside the GE: `size` bytes
+     * at `addr`. A backend that keeps pixels elsewhere downloads before a
+     * read, and before a write too when it needs VRAM current around it;
+     * it uploads what was written later. May be NULL. */
     void (*vram_access)(uint32_t addr, uint32_t size, int write);
 
     /* The host decoded a video frame into `size` bytes at `addr` (RAM or
@@ -216,9 +217,10 @@ typedef struct {
     void (*video)(uint32_t addr, uint32_t size);
 } psp_render_backend;
 
-/* Reports a CPU access to VRAM to the active backend (see vram_access). Guest
- * accesses are reported by psp_read and psp_write; host code that writes
- * VRAM through psp_mem_ptr calls this itself. */
+/* Reports a CPU access to VRAM to the active backend (see vram_access), before
+ * it happens. Guest accesses are reported by psp_read, psp_write,
+ * psp_mem_read_block and psp_mem_write_block; host code that writes VRAM
+ * through psp_mem_ptr calls this itself. */
 void psp_render_vram_access(uint32_t addr, uint32_t size, int write);
 
 /* Reports a decoded video frame to the active backend (see video). */

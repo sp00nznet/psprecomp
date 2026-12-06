@@ -1310,8 +1310,8 @@ static void block_transfer(uint32_t bpp) {
         uint8_t *dst = psp_mem_ptr(to, row);
         if (!src || !dst) { g_ge.transfer_rows_skipped++; continue; }
         psp_render_vram_access(from, row, 0);
-        memmove(dst, src, row);
         psp_render_vram_access(to, row, 1);
+        memmove(dst, src, row);
     }
     g_ge.transfers++;
 }
