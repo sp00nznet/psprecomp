@@ -431,10 +431,40 @@ static void sw_target(uint32_t addr, uint32_t stride, int fmt) {
     g_fb_fmt = fmt;
 }
 
+/* The framebuffer and depth buffer of the draw in hand as host pointers (sw_buffers, from
+ * sw_draw), or NULL when one does not lie whole in one memory region: then the checked
+ * accessors. The GE draws with VRAM access notes off (ge.c), so per pixel a pointer skips
+ * only the region checks and the debug watches. */
+static uint8_t *g_fbp, *g_zp;
+static uint32_t g_zp_addr;
+
+static void sw_buffers(const psp_draw_state *st) {
+    const uint32_t bytes = g_fb_fmt == 3 ? 4u : 2u;
+    g_fbp = g_fb_addr && g_fb_stride ? psp_mem_ptr(g_fb_addr, (271u * g_fb_stride + 480u) * bytes) : NULL;
+    g_zp_addr = st->zaddr;
+    g_zp = st->zaddr && st->zbw > 0 ? psp_mem_ptr(st->zaddr, (271u * (uint32_t)st->zbw + 480u) * 2u) : NULL;
+}
+
+/* A 16- or 32-bit pixel of a buffer at guest address `at`, `p` its pointer for `base`. */
+static uint32_t buf_rd(const uint8_t *p, uint32_t base, uint32_t at, int four) {
+    if (!p) return four ? psp_read32(at) : psp_read16(at);
+    if (four) { uint32_t v; memcpy(&v, p + (at - base), 4); return v; }
+    uint16_t h;
+    memcpy(&h, p + (at - base), 2);
+    return h;
+}
+
+static void buf_wr(uint8_t *p, uint32_t base, uint32_t at, int four, uint32_t v) {
+    if (!p) { if (four) psp_write32(at, v); else psp_write16(at, (uint16_t)v); return; }
+    if (four) { memcpy(p + (at - base), &v, 4); return; }
+    const uint16_t h = (uint16_t)v;
+    memcpy(p + (at - base), &h, 2);
+}
+
 /* 565 has no alpha: blending reads it as 0 (PPSSPP's GetPixelColor). */
 static uint32_t fb_read(uint32_t at) {
-    if (g_fb_fmt == 3) return psp_read32(at);
-    const uint32_t c = psp_color_expand(psp_read16(at), g_fb_fmt);
+    if (g_fb_fmt == 3) return buf_rd(g_fbp, g_fb_addr, at, 1);
+    const uint32_t c = psp_color_expand((uint16_t)buf_rd(g_fbp, g_fb_addr, at, 0), g_fb_fmt);
     return g_fb_fmt == 0 ? c & 0x00FFFFFFu : c;
 }
 
@@ -499,16 +529,16 @@ static uint32_t logic_op(int op, uint32_t old, uint32_t c) {
  * bits the way a colour is. */
 static void fb_write(uint32_t at, uint32_t c, uint32_t mask) {
     if (g_fb_fmt == 3) {
-        if (mask) c = (c & ~mask) | (psp_read32(at) & mask);
-        psp_write32(at, c);
+        if (mask) c = (c & ~mask) | (buf_rd(g_fbp, g_fb_addr, at, 1) & mask);
+        buf_wr(g_fbp, g_fb_addr, at, 1, c);
         return;
     }
     uint32_t p = color_pack(c, g_fb_fmt);
     if (mask) {
         const uint32_t m = color_pack(mask, g_fb_fmt);
-        p = (p & ~m) | (psp_read16(at) & m);
+        p = (p & ~m) | (buf_rd(g_fbp, g_fb_addr, at, 0) & m);
     }
-    psp_write16(at, (uint16_t)p);
+    buf_wr(g_fbp, g_fb_addr, at, 0, p & 0xFFFFu);
 }
 
 /* One fragment through the pipeline. `c` is the interpolated vertex colour,
@@ -532,7 +562,7 @@ static void fragment(const psp_draw_state *st, int x, int y, uint32_t c, float u
     if (st->clear) {
         /* Clear mode writes only the buffers its flags name. A depth-only
          * clear leaves the colour alone. */
-        if (st->clear_depth && have_z) psp_write16(zat, (uint16_t)z);
+        if (st->clear_depth && have_z) buf_wr(g_zp, g_zp_addr, zat, 0, (uint32_t)z);
         c = add_rgb(c, dither);
         if (!st->clear_color && !st->clear_alpha) return;
         /* What a clear leaves out is kept, as the write mask keeps its bits;
@@ -562,7 +592,7 @@ static void fragment(const psp_draw_state *st, int x, int y, uint32_t c, float u
          * destination alpha and relies on it staying as cleared); with it on,
          * SOP's result is written, even when the stencil or depth test fails. */
         uint32_t sten = stencil_of(d), keep = st->write_mask | 0xFF000000u;
-        const int zok = !(st->ztest && have_z) || depth_pass(st->zfunc, z, psp_read16(zat));
+        const int zok = !(st->ztest && have_z) || depth_pass(st->zfunc, z, (int)buf_rd(g_zp, g_zp_addr, zat, 0));
         if (st->stest) {
             const int m = st->stest_mask, ref = st->stest_ref & m, s = (int)sten & m;
             int pass;
@@ -586,7 +616,7 @@ static void fragment(const psp_draw_state *st, int x, int y, uint32_t c, float u
         } else if (!zok) {
             return;
         }
-        if (st->ztest && have_z && st->zwrite) psp_write16(zat, (uint16_t)z);
+        if (st->ztest && have_z && st->zwrite) buf_wr(g_zp, g_zp_addr, zat, 0, (uint32_t)z);
         c = st->blend ? blend(st, c, d, dither) : add_rgb(c, dither);
         c = (c & 0x00FFFFFFu) | sten << 24;
         if (st->logic) c = logic_op(st->logic_op, d, c);
@@ -637,6 +667,10 @@ static void sw_tri(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c
     if (miny < 0) miny = 0;
     if (maxx > 479) maxx = 479;
     if (maxy > 271) maxy = 271;
+    if (minx < st->sc_x0) minx = st->sc_x0;     /* fragment() drops what is outside anyway */
+    if (miny < st->sc_y0) miny = st->sc_y0;
+    if (maxx > st->sc_x1) maxx = st->sc_x1;
+    if (maxy > st->sc_y1) maxy = st->sc_y1;
 
     int64_t area = edge(a, b, c->x, c->y);
     if (area == 0 || (cull > 0 && area < 0) || (cull < 0 && area > 0)) return;
@@ -666,13 +700,15 @@ static void sw_tri(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c
     const float qa = persp ? 1.0f / a->w : 1.0f, qb = persp ? 1.0f / b->w : 1.0f,
                 qc = persp ? 1.0f / c->w : 1.0f;
 
+    /* The edge functions step a pixel at a time: exact integers, the same as edge() afresh. */
+    const int64_t s0 = -((int64_t)b->y - a->y) * SUB, s1 = -((int64_t)c->y - b->y) * SUB,
+                  s2 = -((int64_t)a->y - c->y) * SUB;
     for (int y = miny; y <= maxy; y++) {
-        const int64_t sy = (int64_t)y * SUB + SAMPLE;
-        for (int x = minx; x <= maxx; x++) {
-            const int64_t sx = (int64_t)x * SUB + SAMPLE;
-            int64_t w0 = edge(a, b, sx, sy);   /* weight of c */
-            int64_t w1 = edge(b, c, sx, sy);   /* weight of a */
-            int64_t w2 = edge(c, a, sx, sy);   /* weight of b */
+        const int64_t sy = (int64_t)y * SUB + SAMPLE, sx = (int64_t)minx * SUB + SAMPLE;
+        int64_t w0 = edge(a, b, sx, sy);   /* weight of c */
+        int64_t w1 = edge(b, c, sx, sy);   /* weight of a */
+        int64_t w2 = edge(c, a, sx, sy);   /* weight of b */
+        for (int x = minx; x <= maxx; x++, w0 += s0, w1 += s1, w2 += s2) {
             if (w0 < 0 || w1 < 0 || w2 < 0 || (!w0 && x0) || (!w1 && x1) || (!w2 && x2))
                 continue;
             float la = (float)w1 * inv, lb = (float)w2 * inv, lc = (float)w0 * inv;
@@ -847,6 +883,7 @@ static void sw_draw(int prim, const psp_vertex *v, int count, const psp_draw_sta
     /* Through mode is culled too; clear mode never. Odd strip triangles wind
      * the other way, so their sense flips; fans and lists keep theirs. */
     const int cull = st->cull && !st->clear ? (st->cull_ccw ? 1 : -1) : 0;
+    sw_buffers(st);
     if (prim >= PSP_PRIM_TRIANGLES && prim <= PSP_PRIM_TRIANGLE_FAN)
         for (int i = 0; i < count; i++)
             if (v[i].behind) { sw_clipped(prim, v, count, st, cull); return; }
