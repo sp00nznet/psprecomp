@@ -154,6 +154,7 @@ void psp_ge_callbacks(void);    /* runs the GE's pending signal and finish callb
 void psp_ge_dump_stats(FILE *out);
 void psp_ge_vram_flip(uint32_t addr, uint32_t width, uint32_t fmt);   /* PSPRECOMP_VRAM_LOG */
 uint64_t psp_ge_command_count(void);
+extern uint64_t psp_ge_cycles;     /* the GE's work in CPU cycles, for PSP-speed timing */
 uint64_t psp_ge_vertex_count(void);
 uint64_t psp_ge_pixels(void);
 /* Nonzero: log GE commands and primitives to stderr, as PSPRECOMP_TRACE_GE
@@ -204,7 +205,8 @@ void psp_threadman_yield(void);
 /* Park for `us` of virtual time, as sceKernelDelayThread does. For HLE calls
  * that block on hardware for a known time, such as blocking audio output. */
 void psp_threadman_delay(uint64_t us);
-void psp_threadman_frame_wait(void);
+/* Waits for the next vblank (or later ones, with PSP speed on); returns how many passed. */
+unsigned psp_threadman_frame_wait(void);
 
 /* Interrupt masking is per thread, and the cookie is the previous state --
  * which is why resuming a nested suspend does not enable interrupts. */
@@ -226,6 +228,10 @@ uint64_t psp_threadman_vtime_us(void);
  * and virtual time jumps to the next park's end when no thread can run. Set it
  * before any guest thread starts. */
 void     psp_clock_set_fixed(int on);
+/* PSP speed, off by default: a frame whose CPU and GE work (psp_cycles,
+ * psp_ge_cycles, at 222 MHz) runs past a vblank waits for a later one, so a game
+ * slows down where the PSP did. PSPRECOMP_SPEED_LOG=1 logs each frame's work. */
+void     psp_clock_set_psp_speed(int on);
 int      psp_clock_fixed(void);
 uint64_t psp_clock_now_us(void);
 /* Parks after which another thread had run (so the CPU really was handed over),

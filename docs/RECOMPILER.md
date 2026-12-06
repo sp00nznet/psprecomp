@@ -113,6 +113,15 @@ hardware would have used. This gets its own test suite, because it is silent
 when wrong and it is the first thing to suspect when a recompiled game takes
 the wrong branch once in a thousand iterations.
 
+### Cycle counting
+
+Each label also gets `PSP_CYCLES(n)`, which adds to `psp_cycles` the cost of
+the instructions up to the next label, after PPSSPP's estimate: 1 per
+instruction, 29 for `div.s` and `sqrt.s` (VFPU instructions count 1 for now).
+A branch taken part way still counts the whole stretch. The runtime's PSP speed
+turns the count into PSP time ([THREADING.md](THREADING.md)); code emitted
+before this has no `PSP_CYCLES`, so only the GE's work is counted for it.
+
 ## Readability goals
 
 Borrowed wholesale from the sibling projects, because they are what makes a

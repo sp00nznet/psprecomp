@@ -5,6 +5,7 @@
 #include <string.h>
 
 psp_cpu_state psp_cpu;
+uint64_t psp_cycles;
 
 const char *const psp_reg_names[PSP_NUM_GPR] = {
     "zero","at","v0","v1","a0","a1","a2","a3",

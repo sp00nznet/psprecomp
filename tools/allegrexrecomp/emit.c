@@ -801,7 +801,19 @@ static void emit_function(ectx *c, const a_func *fn) {
         a_insn in;
         a_decode(fetch(an, a), a, &in);
 
-        if (c->is_label[i]) fprintf(f, "L_%08X: PSP_MARK(0x%08Xu);\n", a, a);
+        if (c->is_label[i]) {
+            /* The cycles to the next label, PPSSPP's estimate: one an instruction, 29 for
+             * an FPU divide or square root (VFPU ones cost two there; not counted yet). A
+             * branch taken part way counts the rest anyway. */
+            unsigned cyc = 0;
+            for (uint32_t b = a; b < fn->end && owned_by(an, b, owner); b += 4) {
+                if (b != a && c->is_label[widx(an, b)]) break;
+                a_insn x;
+                a_decode(fetch(an, b), b, &x);
+                cyc += x.op == A_DIV_S || x.op == A_SQRT_S ? 29u : 1u;
+            }
+            fprintf(f, "L_%08X: PSP_MARK(0x%08Xu); PSP_CYCLES(%uu);\n", a, a, cyc);
+        }
         /* Linking indirect calls resume after their slot. jalr $zero links
          * nothing, even though the decoder marks every jalr as a call. */
         last_terminal = in.is_return ||
@@ -1190,6 +1202,8 @@ static void emit_header(FILE *f, const ectx *c, const emit_opts *o) {
         "#  define PSP_SP_CALL(t,a,b) ((void)0)\n"
         "#  define PSP_MARK(a)  ((void)0)\n"
         "#endif\n"
+        "/* Guest CPU cycles run, for PSP-speed timing (psp_cycles, cpu.h). */\n"
+        "#define PSP_CYCLES(n) (psp_cycles += (n))\n"
         "/* Build with -DPSPRECOMP_LOOP_HOOK to have every backward branch call\n"
         " * psp_loop_hook(target), defined by the runtime: a safe point inside a long\n"
         " * guest loop, where a scheduler can preempt or deliver an interrupt. Off,\n"

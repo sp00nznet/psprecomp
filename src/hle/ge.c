@@ -397,6 +397,11 @@ static int light_cmd(uint32_t cmd, uint32_t arg) {
     }
 }
 
+/* The GE's work in CPU cycles, PPSSPP's estimate (its GPUCommon): two a command, a
+ * per-vertex transform cost a primitive, 1.6 a byte of a block transfer. PSP-speed
+ * timing adds it to the CPU's (psp_ge_cycles, hle.h). */
+uint64_t psp_ge_cycles;
+
 /* Tracked state, and the counters that make the report worth reading. */
 static struct {
     uint32_t fbp, fbw, vtype, vaddr, iaddr;
@@ -1314,6 +1319,7 @@ static void block_transfer(uint32_t bpp) {
         memmove(dst, src, row);
     }
     g_ge.transfers++;
+    psp_ge_cycles += (uint64_t)w * h * bpp * 16 / 10;
 }
 
 /* The GE's own VRAM traffic (framebuffer, depth, textures) is not the CPU's. */
@@ -1342,6 +1348,7 @@ static void walk_list(ge_queue *q) {
         uint32_t arg  = word & 0x00FFFFFF;
         q->list += 4;
         g_ge.commands++;
+        psp_ge_cycles += 2;
         if (trace_frame()) fprintf(stderr, "GE @%08X %02X %06X\n", q->list - 4, cmd, arg);
 
         switch (cmd) {
@@ -1353,6 +1360,14 @@ static void walk_list(ge_queue *q) {
             uint32_t count = arg & 0xFFFF;
             g_ge.prims[type]++;
             g_ge.vertices += count;
+            {   /* transform cost a vertex: lighting, generated uv and morphing add to it */
+                uint32_t cost = 20;
+                if (g_lt.enable) { cost += 10; for (int i = 0; i < 4; i++) cost += g_lt.on[i] ? 7u : 0u; }
+                if (g_xf.uvgen) cost += 20;
+                const uint32_t morphs = VT_MORPHS(g_ge.vtype);
+                if (morphs > 1) cost += 5 * morphs;
+                psp_ge_cycles += (uint64_t)cost * count;
+            }
             draw_prim(type, count);
             break;
         }

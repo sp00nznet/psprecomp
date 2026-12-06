@@ -64,7 +64,31 @@ higher priority waits for that park. Without the fixed clock (the default),
 the host's scheduler and host time still decide, and a vblank wait
 (`psp_threadman_frame_wait`) ends at the next vblank of a 59.94 Hz grid on the
 host clock, as on hardware, so a game runs at its own frame rate rather than
-the host's. Either way a vblank wait counts as one frame of virtual time.
+the host's. Either way a vblank wait counts as one frame of virtual time,
+unless PSP speed is on.
+
+## PSP speed
+
+`psp_clock_set_psp_speed(1)` (off by default) makes a frame take as many
+vblanks as its work would on a PSP, so a game slows down where the PSP did. The
+work is counted in CPU cycles at 222 MHz: `psp_cycles` (`cpu.h`), which the
+generated code adds to as it enters each stretch (`PSP_CYCLES`, see
+[RECOMPILER.md](RECOMPILER.md)), plus `psp_ge_cycles` (`hle.h`), the GE's work
+after PPSSPP's estimate: 2 per command, 20 per vertex (plus 10 with lighting
+on, 7 per light on, 20 for generated texture coordinates, 5 per morph weight
+when there is more than one) and w × h × bytes per pixel × 1.6 for a block
+transfer.
+
+- With the fixed clock, the work moves virtual time, so the clocks a game
+  reads show it, and a vblank wait ends at the first vblank after the work
+  done since the last one.
+- In real time, virtual time also adds up every thread's park timeouts, so it
+  can't time a frame. The wait takes the frame's work from the cycles run since
+  the last vblank and ends at the first vblank of the host grid after it.
+- In both, more than 8 frames of work at once (a load) is not caught up.
+- `psp_threadman_frame_wait` returns how many vblanks the wait spanned, and
+  `sceDisplayWaitVblank` adds them all to the vblank count.
+- `PSPRECOMP_SPEED_LOG=1` logs each frame's work to stderr.
 `tests/test_scheduler.c`
 runs its lifecycle stress in both orders and checks the fixed order's turns
 and times.

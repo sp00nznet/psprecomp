@@ -111,11 +111,10 @@ static void hle_SetFrameBuf(void) {
  * whether the game is looping or stuck -- and the yield is what lets the
  * threads that feed that loop run. */
 static void hle_WaitVblank(void) {
-    g_vblank_count++;
     /* A frame boundary is the guest asking for time to pass, so it is the third
      * point where an interrupt is delivered (src/hle/intrman.c) -- and, on one
      * CPU, the most natural place to hand the CPU over. */
-    psp_threadman_frame_wait();
+    g_vblank_count += psp_threadman_frame_wait();
     psp_ret(SCE_KERNEL_ERROR_OK);
 }
 

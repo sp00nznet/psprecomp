@@ -586,8 +586,10 @@ static void wake_waiters(int kind) { (void)kind; }
  * copies of it. */
 static void check_terminated(void);
 
+static void accrue_work(void);
 static void park_for(int kind, uint64_t timeout_us) {
     check_terminated();
+    accrue_work();               /* PSP speed: the work before the wait has taken time */
     psp_thread *t = g_tls_me;
 
 #if PSPRECOMP_REAL_THREADS
@@ -705,33 +707,87 @@ void psp_threadman_yield(void) { park_for(W_DELAY, TICK_US); }
 /* The display's vblank period on the host clock: 1001/60000 s, 59.94 Hz. */
 #define VBLANK_REAL_US 16683ull
 
-void psp_threadman_frame_wait(void) {
+/* PSP speed (psp_clock_set_psp_speed): the guest's CPU and GE work moves the clock, at
+ * the CPU's 222 MHz (psp_cycles, psp_ge_cycles; the GE's adds to the CPU's, as the
+ * frame's own sync makes the CPU wait for it), so the clocks the game reads show the
+ * time its work takes, and a vblank wait ends at the first vblank after that time. A
+ * game then slows down where the PSP did. One game times its frames and adds a vblank
+ * to a frame under 100% of one, which on the PSP alternates 1 and 2 vblanks (40 fps)
+ * in heavy scenes. */
+#define PSP_CPU_MHZ 222ull
+static int      g_psp_speed;
+static uint64_t g_speed_cycles;             /* work already in the clock */
+void psp_clock_set_psp_speed(int on) { g_psp_speed = on; g_speed_cycles = psp_cycles + psp_ge_cycles; }
+
+static void accrue_work(void) {
+    if (!g_psp_speed || !g_tls_depth) return;   /* the CPU holder only: host threads read the clock too */
+    const uint64_t us = (psp_cycles + psp_ge_cycles - g_speed_cycles) / PSP_CPU_MHZ;
+    g_speed_cycles += us * PSP_CPU_MHZ;     /* the remainder waits for the next microsecond */
+    g_vtime_us += us;
+}
+
+/* With PSP speed on: the virtual time of the vblank this wait ends at, the first after
+ * the work since the last one; 0 when off (the wait is one frame long). */
+static uint64_t vblank_target(unsigned *vblanks) {
+    static uint64_t last;                   /* virtual time of the last vblank waited for */
+    *vblanks = 1;
+    if (!g_psp_speed) return 0;
+    accrue_work();
+    if (!last || g_vtime_us < last || g_vtime_us - last > 8 * FRAME_US) last = g_vtime_us;   /* a load's burst: no catching up */
+    const uint64_t n = (g_vtime_us - last) / FRAME_US + 1;
+    if (getenv("PSPRECOMP_SPEED_LOG"))
+        fprintf(stderr, "speed: %llu us since the last vblank, %llu vblanks\n",
+                (unsigned long long)(g_vtime_us - last), (unsigned long long)n);
+    last += n * FRAME_US;
+    *vblanks = (unsigned)n;
+    return last;
+}
+
+unsigned psp_threadman_frame_wait(void) {
     deliver_tick();
 #if PSPRECOMP_REAL_THREADS
     if (!g_fixed_clock) {
         /* Real time: the wait ends at the display's next vblank, as on hardware, so a
          * game runs at its own frame rate, not the host's. Parked a tick at a time,
          * so the other threads run meanwhile. The deadline clock: on Windows the
-         * performance counter, as the wall clock steps and ticks coarsely. */
-        static uint64_t grid;
+         * performance counter, as the wall clock steps and ticks coarsely. With PSP
+         * speed on, not before the frame's work, in PSP time, has passed since the last
+         * vblank: counted in cycles, as virtual time here also adds up every thread's
+         * waits. */
+        static uint64_t grid, last, frame_cycles;
         uint64_t now = host_deadline_us();
         if (!grid) grid = now;
-        const uint64_t next = grid + ((now - grid) / VBLANK_REAL_US + 1) * VBLANK_REAL_US;
+        uint64_t ready = now;
+        if (g_psp_speed) {
+            const uint64_t work = (psp_cycles + psp_ge_cycles - frame_cycles) / PSP_CPU_MHZ;
+            if (getenv("PSPRECOMP_SPEED_LOG")) fprintf(stderr, "speed: frame work %llu us\n", (unsigned long long)work);
+            if (last && work < 8 * FRAME_US && last + work > ready) ready = last + work;   /* a load's burst: no catching up */
+        }
+        const uint64_t next = grid + ((ready - grid) / VBLANK_REAL_US + 1) * VBLANK_REAL_US;
         while ((now = host_deadline_us()) < next) {
             const uint64_t chunk = next - now < TICK_US ? next - now : TICK_US;
             park_for(W_DELAY, chunk);
-            g_vtime_us -= chunk;        /* the CPU is ours again: the wait counts as one frame, below */
+            g_vtime_us -= chunk;        /* the CPU is ours again: the wait counts as frames, below */
         }
-        g_vtime_us += FRAME_US;         /* virtual time a frame a vblank, as before, so it keeps step with real time */
-        return;
+        unsigned vblanks = 1;
+        if (g_psp_speed) {
+            if (last && next > last) vblanks = (unsigned)((next - last + VBLANK_REAL_US / 2) / VBLANK_REAL_US);
+            last = next;
+            frame_cycles = psp_cycles + psp_ge_cycles;
+        }
+        g_vtime_us += FRAME_US * vblanks;   /* virtual time a frame a vblank, as before, so it keeps step with real time */
+        return vblanks;
     }
 #endif
-    park_for(W_DELAY, FRAME_US);
+    unsigned vblanks;
+    const uint64_t target = vblank_target(&vblanks);
+    park_for(W_DELAY, target ? target - g_vtime_us : FRAME_US);
+    return vblanks;
 }
 
 uint64_t psp_threadman_switches(void) { return g_switches; }
 uint64_t psp_threadman_parks(void)    { return g_parks; }
-uint64_t psp_threadman_vtime_us(void) { return g_vtime_us; }
+uint64_t psp_threadman_vtime_us(void) { accrue_work(); return g_vtime_us; }
 
 void psp_clock_set_fixed(int on) {
 #if PSPRECOMP_REAL_THREADS
@@ -746,7 +802,7 @@ void psp_clock_set_fixed(int on) {
     g_epoch_us = on ? FIXED_EPOCH_US : host_now_us();
 }
 int psp_clock_fixed(void) { return g_fixed_clock; }
-uint64_t psp_clock_now_us(void) { return g_epoch_us + g_vtime_us; }
+uint64_t psp_clock_now_us(void) { accrue_work(); return g_epoch_us + g_vtime_us; }
 /* Parks after which another thread had run -- either it took the CPU while this
  * one was parked, or the park waited for it before taking the CPU back -- and
  * the parks that gave up before the thread they waited for was scheduled. The
@@ -1310,7 +1366,7 @@ static void hle_GetThreadStackFreeSize(void) {
 /* Kept ahead of the epoch the run started at, so a game that compares two
  * readings -- or against a value it stored at startup -- never sees time go
  * backwards, and so the value is in the same range a real clock would give. */
-static uint64_t now_us(void) { return g_epoch_us + g_vtime_us; }
+static uint64_t now_us(void) { accrue_work(); return g_epoch_us + g_vtime_us; }
 
 static void hle_GetSystemTime(void) {
     uint32_t out = psp_arg(0);

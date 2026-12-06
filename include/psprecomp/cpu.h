@@ -69,6 +69,10 @@ typedef struct {
 
 extern psp_cpu_state psp_cpu;
 
+/* Guest CPU cycles run so far, about one an instruction (generated code adds each
+ * stretch's cost as it enters it): what PSP-speed timing turns into PSP time. */
+extern uint64_t psp_cycles;
+
 /* Write a GPR, honouring the hardwired-zero rule for $zero. Generated code
  * calls this rather than assigning r[] directly, so a stray write to $zero
  * can never corrupt state. */
