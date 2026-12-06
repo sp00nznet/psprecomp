@@ -149,9 +149,13 @@ void psp_ge_init(void);
 void psp_ge_register(void);
 void psp_ge_reset(void);
 void psp_ge_dump_stats(FILE *out);
+void psp_ge_vram_flip(uint32_t addr, uint32_t width, uint32_t fmt);   /* PSPRECOMP_VRAM_LOG */
 uint64_t psp_ge_command_count(void);
 uint64_t psp_ge_vertex_count(void);
 uint64_t psp_ge_pixels(void);
+/* Nonzero: log GE commands and primitives to stderr, as PSPRECOMP_TRACE_GE
+ * does for one vblank, for as long as the host keeps it set. */
+extern int psp_ge_trace_now;
 
 void psp_sas_init(void);
 void psp_sas_register(void);

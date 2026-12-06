@@ -19,12 +19,43 @@
  * coordinates in texels (through mode addresses texels directly). Colours
  * here and below are 0xAABBGGRR, the GE's own byte order. */
 typedef struct {
-    int      x, y;
+    int      x, y;           /* 12.4 fixed point (1/16 pixel), as the GE
+                                rasterizes: pixel = x / 16 */
     float    z;              /* depth, 0..65535 */
     uint32_t rgba;
     float    u, v;
-    int      behind;         /* behind the eye: triangles using it are dropped */
+    int      behind;         /* behind the eye (clip w <= 0): x, y and z are not
+                                set. The software backend cuts triangles that use
+                                one at the near plane, from `clip`. */
+    float    w;              /* clip-space w of a transformed vertex, for
+                                perspective-correct u and v; 0 in through mode */
+    /* Transformed vertices only (zero in through mode): the position before
+     * the transform and after it. With psp_draw_state.xf, a backend can draw
+     * the primitive again through a different view -- what frame
+     * interpolation does. */
+    float    clip[4];        /* clip space: x, y, z, w */
+    float    pos[3];         /* model space, before WORLD */
 } psp_vertex;
+
+/* The transform a transformed primitive went through. Matrices are in the
+ * GE's order, column by column: world and view 4x3 (the last column is the
+ * translation), projection 4x4. Clip space to screen: x * xscale / w + xpos,
+ * minus the offset, and the same for y and z. */
+typedef struct {
+    float world[12], view[12], proj[16];
+    float xscale, yscale, zscale;
+    float xpos, ypos, zpos;
+    float offx, offy;        /* OFFSETX/OFFSETY, in pixels */
+} psp_xform;
+
+/* Clip space to a screen position, as the GE rounds it (12.4). Returns 0
+ * for a point behind the eye, leaving `out` alone. */
+int psp_project(const psp_xform *xf, const float clip[4], psp_vertex *out);
+
+/* A position in 1/16 pixels to int, floored and held within +-2^29 (2^25
+ * pixels): a vertex just in front of the eye projects billions of pixels
+ * away, and a float out of int's range has no defined conversion. */
+int psp_to_subpixel(float sixteenths);
 
 /* GE primitive types, from the PRIM argument's type field. */
 enum {
@@ -62,6 +93,8 @@ typedef struct {
     int      tex_fmt;        /* TPSM */
     int      tex_swizzle;    /* TMODE bit 0 */
     int      tex_clamp_u, tex_clamp_v;   /* TWRAP */
+    int      tex_min_linear; /* TFLT bit 0: minify bilinearly (mipmap bits ignored) */
+    int      tex_mag_linear; /* TFLT bit 8: magnify bilinearly */
     int      tex_func;       /* TFUNC bits 0-2 */
     int      tex_alpha;      /* TFUNC bit 8: texture alpha is used */
     int      tex_double;     /* TFUNC bit 16: colour doubling */
@@ -87,6 +120,13 @@ typedef struct {
     int      zwrite;         /* !ZMSK */
     uint32_t zaddr;          /* ZBP/ZBW, in VRAM; 16 bits per pixel */
     int      zbw;            /* ZBW: width in pixels */
+
+    /* The transform of a transformed primitive; NULL in through mode. Valid
+     * for the call only: a backend that keeps it must copy it. */
+    const psp_xform *xf;
+    /* Changes whenever a state command ran since the last primitive, so two
+     * primitives with the same id can share a batch and a cached pipeline. */
+    uint32_t id;
 } psp_draw_state;
 
 typedef struct {
@@ -99,19 +139,36 @@ typedef struct {
     void (*set_target)(uint32_t addr, uint32_t stride, int fmt);
 
     /* One assembled primitive. `count` vertices, already in screen space,
-     * drawn with state `st`. */
+     * drawn with state `st`. Transformed primitives arrive whole, including
+     * vertices behind the eye: clipping is the backend's (a GPU clips by
+     * itself; the software backend cuts at the near plane). */
     void (*draw)(int prim, const psp_vertex *v, int count, const psp_draw_state *st);
 
-    /* End of a display list -- a natural point to flush batched work. */
+    /* The interpreter ran out of commands (END, FINISH or the stall): a
+     * natural point to flush batched work. */
     void (*finish)(void);
 
-    /* sceDisplaySetFrameBuf -- show what has accumulated. */
-    void (*present)(void);
+    /* sceDisplaySetFrameBuf: the buffer the PSP now shows. */
+    void (*present)(uint32_t addr, uint32_t stride, int fmt);
+
+    /* The CPU is about to read VRAM, or has written it, outside the GE:
+     * `size` bytes at `addr`. A backend that keeps pixels elsewhere
+     * downloads before a read and uploads after a write. May be NULL. */
+    void (*vram_access)(uint32_t addr, uint32_t size, int write);
 } psp_render_backend;
+
+/* Reports a CPU access to VRAM to the active backend (see vram_access). Guest
+ * accesses are reported by psp_read and psp_write; host code that writes
+ * VRAM through psp_mem_ptr calls this itself. */
+void psp_render_vram_access(uint32_t addr, uint32_t size, int write);
 
 /* Select a backend by name ("software", "null", ...). Returns 0 on success,
  * -1 if the name is unknown, leaving the current backend in place. */
 int psp_render_select(const char *name);
+
+/* Makes `b` the active backend: one the host provides, such as a GPU
+ * backend. NULL goes back to software. */
+void psp_render_use(const psp_render_backend *b);
 
 /* The active backend. Never NULL -- defaults to software. */
 const psp_render_backend *psp_render_current(void);

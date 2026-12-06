@@ -4637,4 +4637,4 @@ before. 0 bad memory accesses, 0 dispatch misses.
   hardware.
 - Sound is mixed but not played to a device.
 - A window with controller input, rather than a scripted harness.
-- Near-plane clipping, fog, back-face culling, perspective-correct texturing.
+- Fog, back-face culling.

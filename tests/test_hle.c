@@ -532,6 +532,49 @@ static void test_ge_display_list(void) {
           "eDRAM is the VRAM window");
     CHECK(call(psp_nid("sceGeEdramGetSize"), 0, 0, 0, 0) == PSP_VRAM_SIZE,
           "eDRAM is 2 MB");
+
+    /* The stall holds when the list and the stall name the same word through
+     * different cache mirrors (one game: stall in 0x4..., list JUMPs to 0x0...). */
+    psp_write32(LIST + 0, 0);                        /* NOP */
+    psp_write32(LIST + 4, 0);                        /* NOP */
+    psp_write32(LIST + 8, 0x0Fu << 24);              /* FINISH */
+    psp_write32(LIST + 12, 0x0Cu << 24);             /* END */
+    before = psp_ge_command_count();
+    qid = call(psp_nid("sceGeListEnQueue"), LIST, (LIST + 8) | 0x40000000u, 0, 0);
+    CHECK(psp_ge_command_count() - before == 2, "stopped at the uncached stall: %llu commands",
+          (unsigned long long)(psp_ge_command_count() - before));
+    call(psp_nid("sceGeListUpdateStallAddr"), qid, 0, 0, 0);
+    CHECK(psp_ge_command_count() - before == 3, "released, ran to FINISH: %llu commands",
+          (unsigned long long)(psp_ge_command_count() - before));
+
+    /* A stall inside a CALLed list keeps the return address for the RET. */
+    psp_write32(LIST + 0x00, (0x10u << 24) | 0x080000);   /* BASE */
+    psp_write32(LIST + 0x04, (0x0Au << 24) | 0x820020);   /* CALL LIST + 0x20 */
+    psp_write32(LIST + 0x08, 0x0Fu << 24);                /* FINISH */
+    psp_write32(LIST + 0x0C, 0x0Cu << 24);                /* END */
+    psp_write32(LIST + 0x20, 0);                          /* NOP */
+    psp_write32(LIST + 0x24, 0);                          /* NOP: the stall */
+    psp_write32(LIST + 0x28, 0x0Bu << 24);                /* RET */
+    psp_write32(LIST + 0x2C, 0);                          /* NOP: reached only if RET is lost */
+    psp_write32(LIST + 0x30, 0x0Cu << 24);                /* END */
+    before = psp_ge_command_count();
+    qid = call(psp_nid("sceGeListEnQueue"), LIST, LIST + 0x24, 0, 0);
+    call(psp_nid("sceGeListUpdateStallAddr"), qid, 0, 0, 0);
+    CHECK(psp_ge_command_count() - before == 6, "RET after a stall returns to the caller: %llu commands",
+          (unsigned long long)(psp_ge_command_count() - before));
+
+    /* OFFSET_ADDR is added to a JUMP target; it does not replace BASE. */
+    psp_write32(LIST + 0x040, (0x10u << 24) | 0x080000);  /* BASE */
+    psp_write32(LIST + 0x044, (0x13u << 24) | 1);         /* OFFSET_ADDR: +0x100 */
+    psp_write32(LIST + 0x048, (0x08u << 24) | 0x820060);  /* JUMP LIST + 0x60, + offset */
+    psp_write32(LIST + 0x060, 0);                         /* NOP: reached only without the offset */
+    psp_write32(LIST + 0x064, 0);
+    psp_write32(LIST + 0x068, 0x0Fu << 24);               /* FINISH */
+    psp_write32(LIST + 0x160, 0x0Fu << 24);               /* FINISH */
+    before = psp_ge_command_count();
+    call(psp_nid("sceGeListEnQueue"), LIST + 0x40, 0, 0, 0);
+    CHECK(psp_ge_command_count() - before == 4, "JUMP adds OFFSET_ADDR: %llu commands",
+          (unsigned long long)(psp_ge_command_count() - before));
 }
 
 /* A list that jumps to itself must terminate rather than hang the host -- this
