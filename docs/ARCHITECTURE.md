@@ -72,6 +72,11 @@ No TLB, so this is the whole of address translation:
 | `0x04000000`–`0x041FFFFF` | 2 MB | VRAM |
 | `0x08000000`–`0x09FFFFFF` | 32 MB | Main RAM |
 
+VRAM appears four times over `0x04000000`–`0x047FFFFF`. On the PSP the mirrors at
+`0x04200000` and `0x04600000` show depth buffers in the GE's swizzled and linear
+orders (a game reads its depth as a texture through them); here all four are the
+same bytes, and the software rasterizer writes depth row by row, the linear view.
+
 Each region is mirrored at three segment bases that differ only in cache
 behaviour — `0x0…` cached, `0x4…` uncached, `0x8…` kernel-cached. Since we do
 not model the cache, all three fold onto one backing store by masking with

@@ -33,6 +33,11 @@ extern "C" {
 #define PSP_SCRATCH_SIZE    0x00004000u  /* 16 KB */
 #define PSP_VRAM_BASE       0x04000000u
 #define PSP_VRAM_SIZE       0x00200000u  /* 2 MB */
+/* VRAM appears four times over 0x04000000-0x047FFFFF. On the PSP the mirrors at
+ * 0x04200000 and 0x04600000 show depth in the GE's swizzled and linear orders; here
+ * all four are the same bytes, as the software rasterizer writes depth row by row
+ * (the linear view). */
+#define PSP_VRAM_SPAN       0x00800000u
 #define PSP_RAM_BASE        0x08000000u
 #define PSP_RAM_SIZE        0x02000000u  /* 32 MB */
 

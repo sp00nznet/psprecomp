@@ -126,7 +126,8 @@ uses them has been compared with PPSSPP's output yet:
 - **Colour test, stencil test and operations, logic ops, write masks** (`test_pixel_ops`).
 - **Block transfers** (TRXKICK, `test_block_transfer`): rows copied as if through a
   temporary, each destination row reported to the backend as written. A row past the end of
-  memory is skipped and counted, where PPSSPP wraps it through VRAM's mirrors.
+  memory, or running off the end of a VRAM mirror, is skipped and counted, where PPSSPP wraps
+  it into the next mirror.
 - **Skinning** (`test_skinning`): up to eight bone matrices, after morphing, in plain float
   where the GE rounds each product and sum to float24.
 - **Bounding-box test** (BBOX and BJUMP, `test_bbox`): the vertices are transformed as a

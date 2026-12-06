@@ -816,8 +816,8 @@ static void vram_note(uint64_t key, const char *what) {
     fprintf(stderr, "vram: flip %llu %s\n", (unsigned long long)g_flips, what);
 }
 
-static int in_vram(uint32_t a) { return ((a & PSP_ADDR_MASK) - PSP_VRAM_BASE) < PSP_VRAM_SIZE; }
-static uint32_t voff(uint32_t a) { return (a & PSP_ADDR_MASK) - PSP_VRAM_BASE; }
+static int in_vram(uint32_t a) { return ((a & PSP_ADDR_MASK) - PSP_VRAM_BASE) < PSP_VRAM_SPAN; }
+static uint32_t voff(uint32_t a) { return ((a & PSP_ADDR_MASK) - PSP_VRAM_BASE) & (PSP_VRAM_SIZE - 1); }
 
 static uint32_t fb_vram(void);
 
@@ -1291,8 +1291,8 @@ static void walk_list(ge_queue *q);
  * DoBlockTransfer): base addresses 16-byte aligned with the high byte from
  * the width command, strides in pixels (multiples of 8, over 1024 counts as
  * 0). The destination rows are reported as written, so a GPU backend re-reads
- * them. shortcut: a row past the end of RAM or VRAM is skipped; PPSSPP wraps
- * it through VRAM's mirrors, which psprecomp doesn't map. shortcut: a row
+ * them. shortcut: a row past the end of RAM, or running off the end of a VRAM
+ * mirror, is skipped; PPSSPP wraps it into the next mirror. shortcut: a row
  * overlapping itself is memmoved; the GE copies it in 16-byte blocks with
  * other results (PPSSPP's BlockTransferOverlappingRow), port it if a game
  * scrolls in place. */

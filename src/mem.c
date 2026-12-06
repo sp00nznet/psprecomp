@@ -24,9 +24,10 @@ void psp_mem_vram_quiet(int delta) { g_vram_quiet += delta; }
 _Static_assert(PSP_VRAM_SIZE >> 16 <= 32, "one page bit per 64 KB of VRAM");
 
 static void note_vram(uint32_t addr, uint32_t width, int write) {
-    const uint32_t off = (addr & PSP_ADDR_MASK) - PSP_VRAM_BASE;
-    if (off >= PSP_VRAM_SIZE || g_vram_quiet) return;
-    psp_render_vram_access(addr, width, write);   /* before the read: a GPU backend downloads */
+    uint32_t off = (addr & PSP_ADDR_MASK) - PSP_VRAM_BASE;
+    if (off >= PSP_VRAM_SPAN || g_vram_quiet) return;
+    off &= PSP_VRAM_SIZE - 1;                     /* a mirror: the VRAM it shows */
+    psp_render_vram_access(PSP_VRAM_BASE + off, width, write);   /* before the read: a GPU backend downloads */
     if (write) {
         if (!psp_mem_vram.writes++) psp_mem_vram.wfn = psp_trace_last();
         psp_mem_vram.wpages |= 1u << (off >> 16);
@@ -151,8 +152,8 @@ void *psp_mem_ptr(uint32_t addr, uint32_t size) {
         if (off + size > PSP_RAM_SIZE) return NULL;   /* straddles the end */
         return psp_mem.ram + off;
     }
-    if (a >= PSP_VRAM_BASE && a < PSP_VRAM_BASE + PSP_VRAM_SIZE) {
-        uint32_t off = a - PSP_VRAM_BASE;
+    if (a >= PSP_VRAM_BASE && a < PSP_VRAM_BASE + PSP_VRAM_SPAN) {
+        uint32_t off = (a - PSP_VRAM_BASE) & (PSP_VRAM_SIZE - 1);     /* and its mirrors */
         if (off + size > PSP_VRAM_SIZE) return NULL;
         return psp_mem.vram + off;
     }
