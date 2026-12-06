@@ -101,6 +101,7 @@
 #define GE_TPSM         0xC3
 #define GE_CLOAD        0xC4
 #define GE_CMODE        0xC5
+#define GE_TFLT         0xC6
 #define GE_TWRAP        0xC7
 #define GE_TFUNC        0xC9
 #define GE_TEC          0xCA
@@ -127,13 +128,20 @@ typedef struct {
     uint32_t list;      /* current read pointer */
     uint32_t stall;     /* stop before this address; 0 means "no stall" */
     uint32_t base;      /* GE_BASE: high bits for addresses */
-    uint32_t origin;
+    uint32_t offset;    /* GE_OFFSET_ADDR / GE_ORIGIN_ADDR: added to every address, as PPSSPP's offsetAddr */
+    struct { uint32_t ret, offset; } stack[GE_STACK];   /* CALL: kept across a stall, as PPSSPP's per-list stack */
+    int      sp;
     int      used;
     int      done;
 } ge_queue;
 
 static ge_queue g_queue[MAX_QUEUES];
 static uint32_t g_next_id;
+
+/* A list-relative address, as PPSSPP's getRelativeAddress. */
+static uint32_t ge_addr(const ge_queue *q, uint32_t arg) {
+    return (q->offset + (q->base | arg)) & 0x0FFFFFFFu;
+}
 
 static uint64_t g_unsupported;     /* vertices in a format we do not read */
 
@@ -187,22 +195,36 @@ static void xf_reset(void) {
     g_xf.uscale = g_xf.vscale = 1;
 }
 
-/* Model space to screen pixels. Returns 0 for a point behind the eye.
- * ponytail: no near-plane clipping, so a primitive with any vertex behind the
- * eye is dropped whole; add clipping when 3D scenes lose triangles. */
-static int transform(const float p[3], float *sx, float *sy, float *sz) {
+/* Model space to clip space: world, view, projection. */
+static void to_clip(const float p[3], float c[4]) {
     const float *W = g_xf.world, *V = g_xf.view, *P = g_xf.proj;
-    float w[3], v[3], c[4];
+    float w[3], v[3];
     for (int r = 0; r < 3; r++)
         w[r] = W[r] * p[0] + W[3 + r] * p[1] + W[6 + r] * p[2] + W[9 + r];
     for (int r = 0; r < 3; r++)
         v[r] = V[r] * w[0] + V[3 + r] * w[1] + V[6 + r] * w[2] + V[9 + r];
     for (int r = 0; r < 4; r++)
         c[r] = P[r] * v[0] + P[4 + r] * v[1] + P[8 + r] * v[2] + P[12 + r];
+}
+
+/* A screen position in 1/16 pixels, held within +-2^29 (2^25 pixels): a
+ * vertex just in front of the eye projects billions of pixels away, and a
+ * float out of int's range has no defined conversion. The renderer's edge
+ * products stay within 64 bits at this bound. */
+static int to_sub(float f) {
+    const float lim = (float)(1 << 29);
+    return f != f ? 0 : (int)floorf(f < -lim ? -lim : (f > lim ? lim : f));
+}
+
+/* Clip space to screen position, 12.4. The GE rounds to the subpixel
+ * up from 0.625, as PPSSPP's ClipToScreen (x * 16 + 0.375, offset in 12.4).
+ * Returns 0 for a point behind the eye. */
+static int project(const float c[4], psp_vertex *out) {
     if (c[3] <= 0) return 0;
-    *sx = c[0] / c[3] * g_xf.xscale + g_xf.xpos - g_xf.offx;
-    *sy = c[1] / c[3] * g_xf.yscale + g_xf.ypos - g_xf.offy;
-    *sz = c[2] / c[3] * g_xf.zscale + g_xf.zpos;
+    out->x = to_sub((c[0] * g_xf.xscale / c[3] + g_xf.xpos) * 16.0f + 0.375f - g_xf.offx * 16.0f);
+    out->y = to_sub((c[1] * g_xf.yscale / c[3] + g_xf.ypos) * 16.0f + 0.375f - g_xf.offy * 16.0f);
+    out->z = c[2] / c[3] * g_xf.zscale + g_xf.zpos;
+    out->w = c[3];
     return 1;
 }
 
@@ -374,7 +396,7 @@ void psp_ge_dump_stats(FILE *out) {
     }
     fprintf(out, "    pixels written: %llu\n", (unsigned long long)psp_render_pixels());
     if (g_xf.behind)
-        fprintf(out, "    %llu vertices behind the eye; their triangles dropped (no clipping)\n",
+        fprintf(out, "    %llu vertices behind the eye; their triangles cut at the near plane\n",
                 (unsigned long long)g_xf.behind);
     if (psp_render_unsupported_texels())
         fprintf(out, "    %llu texels in an undecoded format (DXT), drawn magenta\n",
@@ -469,7 +491,7 @@ static void read3(uint32_t a, int fmt, int raw, float v[3]) {
 }
 
 static int read_vertex(uint32_t addr, uint32_t vtype, int tex_off, int col_off,
-                       int nrm_off, int pos_off, psp_vertex *out) {
+                       int nrm_off, int pos_off, psp_vertex *out, float clip[4]) {
     float pos[3];
     /* Through mode reads 8/16-bit values as integers; transformed mode reads
      * them as fixed point, signed for positions. */
@@ -504,10 +526,11 @@ static int read_vertex(uint32_t addr, uint32_t vtype, int tex_off, int col_off,
     if (!VT_POS(vtype)) return 0;
     read3(addr + (uint32_t)pos_off, (int)VT_POS(vtype), through, pos);
     out->behind = 0;
+    out->w = 0;
     if (through) {
         /* Through mode's depth is an unsigned 16-bit value. */
-        out->x = (int)pos[0];
-        out->y = (int)pos[1];
+        out->x = to_sub(truncf(pos[0] * 16.0f));    /* float positions keep their fraction */
+        out->y = to_sub(truncf(pos[1] * 16.0f));
         out->z = VT_POS(vtype) == 2 ? (float)psp_read16(addr + (uint32_t)pos_off + 4) : pos[2];
         return 1;
     }
@@ -516,12 +539,54 @@ static int read_vertex(uint32_t addr, uint32_t vtype, int tex_off, int col_off,
         if (nrm_off >= 0) read3(addr + (uint32_t)nrm_off, (int)VT_NORMAL(vtype), 0, n);
         out->rgba = light_vertex(pos, n, out->rgba);
     }
-    float sx, sy, sz;
-    if (!transform(pos, &sx, &sy, &sz)) { out->behind = 1; g_xf.behind++; return 1; }
-    out->x = (int)floorf(sx);
-    out->y = (int)floorf(sy);
-    out->z = sz;
+    to_clip(pos, clip);
+    if (!project(clip, out)) { out->behind = 1; g_xf.behind++; }
     return 1;
+}
+
+static uint32_t lerp_rgba(uint32_t a, uint32_t b, float t) {
+    uint32_t r = 0;
+    for (int s = 0; s < 32; s += 8) {
+        const float ca = (float)((a >> s) & 0xFF), cb = (float)((b >> s) & 0xFF);
+        r |= (uint32_t)(int)(ca + (cb - ca) * t + 0.5f) << s;
+    }
+    return r;
+}
+
+/* Triangles with a vertex behind the eye, cut at the near plane (z >= -w in
+ * clip space) the way the GE does, and the part in front drawn. Dropped whole,
+ * a wall or floor beside a first-person camera left black blocks at the screen
+ * edge. Only these primitives come here, so the rest draw exactly as before.
+ * Attributes interpolate linearly in clip space, which is exact there. */
+static void draw_clipped(uint32_t type, const psp_vertex *v, const float (*c)[4], uint32_t n) {
+    const uint32_t step = type == PSP_PRIM_TRIANGLES ? 3 : 1;
+    for (uint32_t i = 0; i + 2 < n; i += step) {
+        const uint32_t k[3] = { type == PSP_PRIM_TRIANGLE_FAN ? 0 : i, i + 1, i + 2 };
+        psp_vertex out[4];
+        int m = 0, ok = 1;
+        for (int e = 0; e < 3; e++) {
+            const uint32_t a = k[e], b = k[(e + 1) % 3];
+            const float da = c[a][2] + c[a][3], db = c[b][2] + c[b][3];
+            if (da >= 0) { out[m] = v[a]; ok &= !v[a].behind; m++; }
+            if ((da >= 0) != (db >= 0)) {
+                const float t = da / (da - db);
+                float p[4];
+                for (int r = 0; r < 4; r++) p[r] = c[a][r] + (c[b][r] - c[a][r]) * t;
+                out[m] = v[a];
+                out[m].u = v[a].u + (v[b].u - v[a].u) * t;
+                out[m].v = v[a].v + (v[b].v - v[a].v) * t;
+                out[m].rgba = lerp_rgba(v[a].rgba, v[b].rgba, t);
+                out[m].behind = !project(p, &out[m]);
+                ok &= !out[m].behind;
+                m++;
+            }
+        }
+        if (m < 3 || !ok) continue;
+        if (!g_ds.gouraud)                  /* flat: the original last vertex's colour */
+            for (int j = 0; j < m; j++) out[j].rgba = v[k[2]].rgba;
+        const psp_vertex t[6] = { out[0], out[1], out[2], out[0], out[2], out[m == 4 ? 3 : 2] };
+        psp_render_current()->draw(PSP_PRIM_TRIANGLES, t, m == 4 ? 6 : 3, &g_ds);
+    }
 }
 
 
@@ -554,14 +619,17 @@ static void draw_prim(uint32_t type, uint32_t count) {
     if (isz && !g_ge.iaddr) { g_unsupported += count; return; }
 
     static psp_vertex v[65536];
+    static float clip[65536][4];
     uint32_t n = 0;
+    int behind = 0;
     for (; n < count; n++) {
         uint32_t idx = n;
         if (isz == 1)      idx = psp_read8(g_ge.iaddr + n);
         else if (isz == 2) idx = psp_read16(g_ge.iaddr + n * 2);
         else if (isz == 4) idx = psp_read32(g_ge.iaddr + n * 4);
         if (!read_vertex(g_ge.vaddr + idx * (uint32_t)stride, g_ge.vtype,
-                         tex_off, col_off, nrm_off, pos_off, &v[n])) break;
+                         tex_off, col_off, nrm_off, pos_off, &v[n], clip[n])) break;
+        behind |= v[n].behind;
     }
     /* The GE leaves its read pointer after what a primitive consumed, so the
      * next PRIM continues from there without a new VADDR (or IADDR). */
@@ -571,11 +639,16 @@ static void draw_prim(uint32_t type, uint32_t count) {
     if (trace_frame()) {
         fprintf(stderr, "  mat %08X cbp %08X lt %d tex0 %08X\n", g_material, g_cbp, g_lt.enable,
                 psp_read32(g_ds.tex_addr));
-        for (uint32_t k = 0; k < n && k < 16; k++)
-            fprintf(stderr, "  v%u (%d,%d,%.0f) rgba %08X uv %.1f %.1f texel %08X\n", k, v[k].x, v[k].y,
+        for (uint32_t k = 0; k < n && k < 16; k++) {
+            if (v[k].behind) { fprintf(stderr, "  v%u behind the eye\n", k); continue; }
+            fprintf(stderr, "  v%u (%.4g,%.4g,%.0f) rgba %08X uv %.1f %.1f texel %08X\n", k,
+                    v[k].x / 16.0, v[k].y / 16.0,
                     (double)v[k].z, v[k].rgba, v[k].u, v[k].v, psp_tex_fetch(&g_ds, (int)v[k].u, (int)v[k].v));
+        }
     }
-    if (n) psp_render_current()->draw((int)type, v, (int)n, &g_ds);
+    if (behind && type >= PSP_PRIM_TRIANGLES && type <= PSP_PRIM_TRIANGLE_FAN)
+        draw_clipped(type, v, (const float (*)[4])clip, n);
+    else if (n) psp_render_current()->draw((int)type, v, (int)n, &g_ds);
 }
 
 /* The framebuffer is always in eDRAM. Games send FBP relative to it, so a high
@@ -589,14 +662,17 @@ static uint32_t fb_vram(void) { return PSP_VRAM_BASE | (g_ge.fbp & (PSP_VRAM_SIZ
  * intermediate state while the CPU is still writing, and without a bound a
  * malformed or partially-written list hangs the host with no diagnostic. */
 static void run_list(ge_queue *q) {
-    uint32_t stack[GE_STACK];
-    int sp = 0;
     uint64_t budget = 1u << 22;
 
     g_ge.lists++;
 
     while (budget--) {
-        if (q->stall && q->list == q->stall) break;   /* caught up to the CPU */
+        /* Caught up to the CPU. Compared through the cache mirrors: one game
+         * starts its list and moves the stall in the uncached mirror (0x4...)
+         * and JUMPs into the cached one, and compared raw the stall was never
+         * met -- the GE ran on into commands and vertices left from an older
+         * frame, and anything new on screen drew from stale or zero data. */
+        if (q->stall && ((q->list ^ q->stall) & PSP_ADDR_MASK) == 0) break;
 
         uint32_t word = psp_read32(q->list);
         uint32_t cmd  = word >> 24;
@@ -625,14 +701,21 @@ static void run_list(ge_queue *q) {
             break;
 
         case GE_JUMP:
-            q->list = (q->base | (arg & 0xFFFFFC));
+            q->list = ge_addr(q, arg & 0xFFFFFC);
             break;
         case GE_CALL:
-            if (sp < GE_STACK) stack[sp++] = q->list;
-            q->list = (q->base | (arg & 0xFFFFFC));
+            if (q->sp < GE_STACK) {
+                q->stack[q->sp].ret = q->list;
+                q->stack[q->sp++].offset = q->offset;
+            }
+            q->list = ge_addr(q, arg & 0xFFFFFC);
             break;
         case GE_RET:
-            if (sp > 0) q->list = stack[--sp];
+            if (q->sp > 0) {
+                q->sp--;
+                q->list = q->stack[q->sp].ret;
+                q->offset = q->stack[q->sp].offset;
+            }
             break;
         case GE_BJUMP:
             /* Conditional on the bounding-box test, which needs geometry we do
@@ -657,8 +740,8 @@ static void run_list(ge_queue *q) {
             break;
 
         case GE_BASE:        q->base = (arg & 0xFF0000) << 8; break;
-        case GE_ORIGIN_ADDR: q->origin = q->list - 4; break;
-        case GE_OFFSET_ADDR: q->base = arg << 8; break;
+        case GE_ORIGIN_ADDR: q->offset = q->list - 4; break;   /* this command's own address */
+        case GE_OFFSET_ADDR: q->offset = arg << 8; break;
 
         case GE_VTYPE: g_ge.vtype = arg; break;
         case GE_FBP:
@@ -736,6 +819,10 @@ static void run_list(ge_queue *q) {
             break;
         case GE_TMODE: g_ds.tex_swizzle = arg & 1; break;
         case GE_TPSM:  g_ds.tex_fmt = (int)(arg & 0xF); break;
+        case GE_TFLT:
+            g_ds.tex_min_linear = arg & 1;          /* 1, 5 and 7 are linear within a level */
+            g_ds.tex_mag_linear = (arg >> 8) & 1;
+            break;
         case GE_TWRAP:
             g_ds.tex_clamp_u = arg & 1;
             g_ds.tex_clamp_v = (arg >> 8) & 1;
@@ -786,8 +873,8 @@ static void run_list(ge_queue *q) {
         case GE_SFIX:  g_ds.blend_sfix = arg; break;
         case GE_DFIX:  g_ds.blend_dfix = arg; break;
 
-        case GE_VADDR: g_ge.vaddr = (q->base | (arg & 0xFFFFFF)); break;
-        case GE_IADDR: g_ge.iaddr = (q->base | (arg & 0xFFFFFF)); break;
+        case GE_VADDR: g_ge.vaddr = ge_addr(q, arg & 0xFFFFFF); break;
+        case GE_IADDR: g_ge.iaddr = ge_addr(q, arg & 0xFFFFFF); break;
 
         default:
             if (light_cmd(cmd, arg)) break;
@@ -829,6 +916,7 @@ static void enqueue(int head) {
      * returning, which is indistinguishable from the game's point of view
      * because every way it can observe progress -- ListSync, DrawSync -- then
      * reports completion. */
+    if (trace_frame()) fprintf(stderr, "GE enqueue%s list %08X stall %08X\n", head ? "Head" : "", q->list, q->stall);
     run_list(q);
     psp_ret(q->id);
 }
@@ -847,14 +935,15 @@ static void hle_ListUpdateStallAddr(void) {
         return;
     }
     q->stall = psp_arg(1) & ~3u;
+    if (trace_frame()) fprintf(stderr, "GE stall %08X\n", q->stall);
     if (!q->done) run_list(q);          /* the new stall released more commands */
     psp_ret(SCE_KERNEL_ERROR_OK);
 }
 
 /* Lists are complete by the time they are enqueued, so every sync succeeds
  * immediately. */
-static void hle_ListSync(void) { psp_ret(SCE_KERNEL_ERROR_OK); }
-static void hle_DrawSync(void) { psp_ret(SCE_KERNEL_ERROR_OK); }
+static void hle_ListSync(void) { if (trace_frame()) fprintf(stderr, "GE listsync\n"); psp_ret(SCE_KERNEL_ERROR_OK); }
+static void hle_DrawSync(void) { if (trace_frame()) fprintf(stderr, "GE drawsync\n"); psp_ret(SCE_KERNEL_ERROR_OK); }
 
 static void hle_Break(void)    { psp_ret(SCE_KERNEL_ERROR_OK); }
 static void hle_Continue(void) { psp_ret(SCE_KERNEL_ERROR_OK); }

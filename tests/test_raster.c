@@ -91,10 +91,14 @@ static uint32_t pixel(int x, int y) {
     return psp_read32(FB + (uint32_t)(y * 480 + x) * 4);
 }
 
+/* Opaque black: draws keep the framebuffer's alpha (the stencil), so every
+ * pixel a test expects drawn reads back with alpha FF. */
+#define EMPTY 0xFF000000u
+
 static void clear_fb(void) {
     for (int y = 0; y < 272; y++)
         for (int x = 0; x < 480; x++)
-            psp_write32(FB + (uint32_t)(y * 480 + x) * 4, 0);
+            psp_write32(FB + (uint32_t)(y * 480 + x) * 4, EMPTY);
 }
 
 /* A sprite is the PSP's 2D quad: two vertices, opposite corners. */
@@ -110,10 +114,10 @@ static void test_sprite(void) {
     CHECK(psp_ge_pixels() == 100 * 100, "sprite pixel count: %llu (want 10000)",
           (unsigned long long)psp_ge_pixels());
     CHECK(pixel(150, 100) == 0xFF0000FFu, "sprite interior: 0x%08X", pixel(150, 100));
-    CHECK(pixel(99, 100) == 0, "left of sprite should be untouched: 0x%08X", pixel(99, 100));
-    CHECK(pixel(150, 49) == 0, "above sprite should be untouched: 0x%08X", pixel(150, 49));
+    CHECK(pixel(99, 100) == EMPTY, "left of sprite should be untouched: 0x%08X", pixel(99, 100));
+    CHECK(pixel(150, 49) == EMPTY, "above sprite should be untouched: 0x%08X", pixel(150, 49));
     /* Half-open on the far edge, so adjacent sprites tile without overlapping. */
-    CHECK(pixel(200, 100) == 0, "far edge is exclusive: 0x%08X", pixel(200, 100));
+    CHECK(pixel(200, 100) == EMPTY, "far edge is exclusive: 0x%08X", pixel(200, 100));
 }
 
 static void test_triangle(void) {
@@ -130,7 +134,7 @@ static void test_triangle(void) {
           (unsigned long long)psp_ge_pixels());
     CHECK(pixel(20, 20) == 0xFF00FF00u, "inside triangle: 0x%08X", pixel(20, 20));
     /* The hypotenuse runs from (110,10) to (10,110); (100,100) is well past it. */
-    CHECK(pixel(100, 100) == 0, "outside hypotenuse: 0x%08X", pixel(100, 100));
+    CHECK(pixel(100, 100) == EMPTY, "outside hypotenuse: 0x%08X", pixel(100, 100));
 }
 
 /* Winding must not matter while back-face culling is unimplemented, or half of
@@ -145,6 +149,19 @@ static void test_winding(void) {
     cmd(0x04, (3u << 16) | 3);
     end_list();
     CHECK(pixel(20, 20) == 0xFFFFFFFFu, "reversed winding still fills: 0x%08X",
+          pixel(20, 20));
+
+    /* Flat shading takes the last vertex's colour whichever way it winds. */
+    psp_ge_reset();
+    clear_fb();
+    begin_list();
+    cmd(0x50, 0);                                  /* SHADE flat */
+    vertex(0, 10, 10, 0xFF0000FFu);
+    vertex(1, 10, 110, 0xFF00FF00u);
+    vertex(2, 110, 10, 0xFFFF0000u);
+    cmd(0x04, (3u << 16) | 3);
+    end_list();
+    CHECK(pixel(20, 20) == 0xFFFF0000u, "flat reversed winding uses the last vertex: 0x%08X",
           pixel(20, 20));
 }
 
@@ -162,7 +179,7 @@ static void test_clipping(void) {
     CHECK(psp_ge_pixels() == 50 * 50, "clipped sprite: %llu (want 2500)",
           (unsigned long long)psp_ge_pixels());
     CHECK(pixel(0, 0) == 0xFFFF0000u, "clipped sprite covers origin");
-    CHECK(pixel(479, 271) == 0, "far corner untouched: 0x%08X", pixel(479, 271));
+    CHECK(pixel(479, 271) == EMPTY, "far corner untouched: 0x%08X", pixel(479, 271));
 }
 
 /* Transformed geometry goes through world, view and projection, then the
@@ -223,9 +240,171 @@ static void test_transformed_quad(void) {
     CHECK(pixel(185, 75) == 0xFF000040u, "top-left quarter shows texel (0,0): 0x%08X", pixel(185, 75));
     CHECK(pixel(415, 75) == 0xFF000080u, "top-right quarter shows texel (1,0): 0x%08X", pixel(415, 75));
     CHECK(pixel(185, 200) == 0xFF0000C0u, "bottom-left quarter shows texel (0,1): 0x%08X", pixel(185, 200));
-    CHECK(pixel(175, 136) == 0, "world translation moved the left edge past x=175: 0x%08X", pixel(175, 136));
-    CHECK(pixel(425, 136) == 0, "right edge stops before x=425: 0x%08X", pixel(425, 136));
-    CHECK(pixel(300, 64) == 0, "top edge is at y=68: 0x%08X", pixel(300, 64));
+    CHECK(pixel(175, 136) == EMPTY, "world translation moved the left edge past x=175: 0x%08X", pixel(175, 136));
+    CHECK(pixel(425, 136) == EMPTY, "right edge stops before x=425: 0x%08X", pixel(425, 136));
+    CHECK(pixel(300, 64) == EMPTY, "top edge is at y=68: 0x%08X", pixel(300, 64));
+}
+
+/* A floor triangle that runs from in front of the eye to behind it. The GE cuts
+ * it at the near plane and draws the part in front; dropped whole, the floor
+ * under a first-person camera showed black blocks. Perspective with near 1,
+ * far 100, 90 degrees: corners at z -2 land on (120, 204) and (360, 204), and
+ * the near-plane cut runs off the bottom edge between x 60 and 420. */
+static void test_near_clip(void) {
+    psp_ge_reset();
+    clear_fb();
+    g_pc = 0;
+    cmd(0x10, (VERTS >> 8) & 0xFF0000);
+    cmd(0x9C, FB & 0xFFFFFF);
+    cmd(0x9D, ((FB >> 8) & 0xFF0000) | 480);
+    cmd(0x12, (7u << 2) | (3u << 7));               /* 8888, float xyz */
+    cmd(0x01, VERTS & 0xFFFFFF);
+    fcmd(0x42, 240.0f);  fcmd(0x43, -136.0f);
+    fcmd(0x45, 2048.0f); fcmd(0x46, 2048.0f);
+    cmd(0x4C, (2048 - 240) << 4);
+    cmd(0x4D, (2048 - 136) << 4);
+    cmd(0x3E, 0);                                   /* PROJ, column by column */
+    const float proj[16] = { 1, 0, 0, 0,  0, 1, 0, 0,  0, 0, -101.0f / 99, -1,  0, 0, -200.0f / 99, 0 };
+    for (int k = 0; k < 16; k++) fcmd(0x3F, proj[k]);
+    const float tri[3][3] = { { -1, -1, -2 }, { 1, -1, -2 }, { 0, -1, 2 } };
+    for (int i = 0; i < 3; i++) {
+        uint32_t a = VERTS + (uint32_t)i * 16;
+        psp_write32(a, 0xFFFFFFFFu);
+        for (int k = 0; k < 3; k++) psp_write32(a + 4 + (uint32_t)k * 4, fbits(tri[i][k]));
+    }
+    cmd(0x04, (3u << 16) | 3);
+    end_list();
+
+    CHECK(pixel(240, 250) == 0xFFFFFFFFu, "the part in front of the eye draws: 0x%08X", pixel(240, 250));
+    CHECK(pixel(100, 250) == 0xFFFFFFFFu, "out to the cut edges: 0x%08X", pixel(100, 250));
+    CHECK(pixel(70, 250) == EMPTY, "and no further: 0x%08X", pixel(70, 250));
+    CHECK(pixel(240, 200) == EMPTY, "the far edge is at y 204: 0x%08X", pixel(240, 200));
+}
+
+/* A textured floor running from z -2 (screen y 204) to z -6 (y 158.7), v 1 at
+ * the near edge and 0 at the far one. The texel boundary v = 0.5 lies at z -4,
+ * screen y 170; affine interpolation puts it at the screen midpoint, y 181. */
+static void test_perspective_texture(void) {
+    for (int y = 0; y < 2; y++)
+        for (int x = 0; x < 2; x++)
+            psp_write32(TEX + (uint32_t)(y * 2 + x) * 4, 0xFF000000u | (uint32_t)(0x40 * (y * 2 + x + 1)));
+    psp_ge_reset();
+    clear_fb();
+    g_pc = 0;
+    cmd(0x10, (VERTS >> 8) & 0xFF0000);
+    cmd(0x9C, FB & 0xFFFFFF);
+    cmd(0x9D, ((FB >> 8) & 0xFF0000) | 480);
+    cmd(0x12, VTYPE_3D);
+    cmd(0x01, VERTS & 0xFFFFFF);
+    fcmd(0x42, 240.0f);  fcmd(0x43, -136.0f);
+    fcmd(0x45, 2048.0f); fcmd(0x46, 2048.0f);
+    cmd(0x4C, (2048 - 240) << 4);
+    cmd(0x4D, (2048 - 136) << 4);
+    cmd(0x3E, 0);
+    const float proj[16] = { 1, 0, 0, 0,  0, 1, 0, 0,  0, 0, -101.0f / 99, -1,  0, 0, -200.0f / 99, 0 };
+    for (int k = 0; k < 16; k++) fcmd(0x3F, proj[k]);
+    cmd(0x1E, 1);                                   /* 2x2 8888 texture, replace */
+    cmd(0xA0, TEX & 0xFFFFFF);
+    cmd(0xA8, ((TEX >> 8) & 0xFF0000) | 2);
+    cmd(0xB8, (1u << 8) | 1u);
+    cmd(0xC3, 3);
+    cmd(0xC9, 3);
+    const float q[4][5] = { { -1, -1, -2, 0, 1 }, { 1, -1, -2, 1, 1 }, { -1, -1, -6, 0, 0 }, { 1, -1, -6, 1, 0 } };
+    for (int i = 0; i < 4; i++) {
+        fvertex(i, q[i][0], q[i][1], q[i][3], q[i][4]);
+        psp_write32(VERTS + (uint32_t)i * 24 + 20, fbits(q[i][2]));
+    }
+    cmd(0x04, (4u << 16) | 4);
+    end_list();
+
+    CHECK(pixel(200, 165) == 0xFF000040u, "far half shows texel row 0: 0x%08X", pixel(200, 165));
+    CHECK(pixel(200, 175) == 0xFF0000C0u, "row 1 starts at y 170, not the affine 181: 0x%08X",
+          pixel(200, 175));
+}
+
+/* Lines and points, in through mode. A line draws max(|dx|, |dy|) pixels and
+ * leaves out its end pixel; one drawn right to left covers the same pixels as
+ * the other way. */
+static void test_lines_and_points(void) {
+    psp_ge_reset();
+    clear_fb();
+    begin_list();
+    vertex(0, 10, 20, 0xFFFFFFFFu);  vertex(1, 20, 20, 0xFFFFFFFFu);
+    cmd(0x04, (1u << 16) | 2);                     /* lines */
+    end_list();
+    CHECK(psp_ge_pixels() == 10, "a 10-pixel line draws 10 pixels: %llu", (unsigned long long)psp_ge_pixels());
+    CHECK(pixel(10, 20) == 0xFFFFFFFFu && pixel(19, 20) == 0xFFFFFFFFu, "line covers 10..19");
+    CHECK(pixel(20, 20) == EMPTY, "the end pixel is left out: 0x%08X", pixel(20, 20));
+
+    psp_ge_reset();
+    clear_fb();
+    begin_list();
+    vertex(0, 20, 30, 0xFFFFFFFFu);  vertex(1, 10, 30, 0xFFFFFFFFu);
+    vertex(2, 50, 60, 0xFFFFFFFFu);  vertex(3, 55, 65, 0xFFFFFFFFu);
+    cmd(0x04, (1u << 16) | 4);
+    end_list();
+    CHECK(pixel(10, 30) == 0xFFFFFFFFu && pixel(19, 30) == 0xFFFFFFFFu && pixel(20, 30) == EMPTY,
+          "a line drawn leftwards covers 10..19 too");
+    CHECK(pixel(50, 60) == 0xFFFFFFFFu && pixel(54, 64) == 0xFFFFFFFFu && pixel(55, 65) == EMPTY,
+          "a diagonal steps both ways");
+
+    /* A strip shares its joints: 10 + 10 pixels, the corner once. */
+    psp_ge_reset();
+    clear_fb();
+    begin_list();
+    vertex(0, 100, 100, 0xFFFFFFFFu);  vertex(1, 110, 100, 0xFFFFFFFFu);  vertex(2, 110, 110, 0xFFFFFFFFu);
+    cmd(0x04, (2u << 16) | 3);                     /* line strip */
+    end_list();
+    CHECK(psp_ge_pixels() == 20, "strip pixel count: %llu (want 20)", (unsigned long long)psp_ge_pixels());
+    CHECK(pixel(110, 100) == 0xFFFFFFFFu && pixel(110, 110) == EMPTY, "strip corner drawn, end left out");
+
+    /* Gouraud starts at the first vertex's colour; flat takes the second's. */
+    psp_ge_reset();
+    clear_fb();
+    begin_list();
+    cmd(0x50, 1);                                  /* SHADE gouraud */
+    vertex(0, 10, 40, 0xFF0000FFu);  vertex(1, 20, 40, 0xFFFF0000u);
+    cmd(0x04, (1u << 16) | 2);
+    cmd(0x50, 0);                                  /* SHADE flat */
+    vertex(2, 10, 50, 0xFF0000FFu);  vertex(3, 20, 50, 0xFFFF0000u);
+    cmd(0x04, (1u << 16) | 2);
+    vertex(4, 300, 200, 0xFF00FF00u);
+    cmd(0x04, (0u << 16) | 1);                     /* points */
+    end_list();
+    CHECK(pixel(10, 40) == 0xFF0000FFu, "gouraud line starts at the first colour: 0x%08X", pixel(10, 40));
+    CHECK(pixel(15, 40) != 0xFF0000FFu && pixel(15, 40) != 0xFFFF0000u, "and blends: 0x%08X", pixel(15, 40));
+    CHECK(pixel(10, 50) == 0xFFFF0000u, "flat line uses the second colour: 0x%08X", pixel(10, 50));
+    CHECK(pixel(300, 200) == 0xFF00FF00u && pixel(301, 200) == EMPTY, "a point is one pixel");
+
+    /* Vertices a billion pixels away (float through-mode positions): only the
+     * on-screen part is walked, and it lands where the full walk would. */
+    psp_ge_reset();
+    clear_fb();
+    begin_list();
+    cmd(0x12, VTYPE_3D | (1u << 23));
+    fvertex(0, 10, 20, 0, 0);       fvertex(1, 2e9f, 20, 0, 0);
+    fvertex(2, -1e9f, -1e9f, 0, 0); fvertex(3, 1e9f, 1e9f, 0, 0);
+    cmd(0x04, (1u << 16) | 4);
+    end_list();
+    CHECK(psp_ge_pixels() == 470 + 272, "far lines: %llu pixels (want 470 + 272)",
+          (unsigned long long)psp_ge_pixels());
+    CHECK(pixel(10, 20) == 0xFFFFFFFFu && pixel(479, 20) == 0xFFFFFFFFu && pixel(9, 20) == EMPTY,
+          "a far line runs from its start to the screen edge");
+    CHECK(pixel(0, 0) == 0xFFFFFFFFu && pixel(271, 271) == 0xFFFFFFFFu && pixel(1, 0) == EMPTY,
+          "a far diagonal crosses the screen on x = y");
+
+    /* A triangle with corners past int's range: the right half above x = y
+     * fills, and nothing wraps or overflows into the other half. */
+    psp_ge_reset();
+    clear_fb();
+    begin_list();
+    cmd(0x12, VTYPE_3D | (1u << 23));
+    fvertex(0, -3e9f, -3e9f, 0, 0); fvertex(1, 3e9f, 3e9f, 0, 0); fvertex(2, 3e9f, -3e9f, 0, 0);
+    cmd(0x04, (3u << 16) | 3);
+    end_list();
+    CHECK(pixel(100, 50) == 0xFFFFFFFFu && pixel(479, 0) == 0xFFFFFFFFu && pixel(479, 271) == 0xFFFFFFFFu,
+          "a far triangle fills its side of x = y");
+    CHECK(pixel(50, 100) == EMPTY && pixel(0, 271) == EMPTY, "and not the other side");
 }
 
 static void test_triangle_strip(void) {
@@ -242,6 +421,32 @@ static void test_triangle_strip(void) {
     /* Two triangles sharing an edge tile the square without a seam. */
     CHECK(pixel(20, 20) == 0xFFFFFFFFu, "strip tri 0: 0x%08X", pixel(20, 20));
     CHECK(pixel(100, 100) == 0xFFFFFFFFu, "strip tri 1: 0x%08X", pixel(100, 100));
+
+    /* Blended, a pixel drawn twice shows: the diagonal and the far edges must
+     * each be drawn once, or a fading screen of tiles shows its seams. */
+    psp_ge_reset();
+    clear_fb();
+    begin_list();
+    cmd(0x21, 1);                                  /* ABE */
+    cmd(0xDF, (0u << 8) | (3u << 4) | 2u);         /* SRC_ALPHA, 1 - SRC_ALPHA, ADD */
+    vertex(0, 10, 10, 0x80FFFFFFu);
+    vertex(1, 110, 10, 0x80FFFFFFu);
+    vertex(2, 10, 110, 0x80FFFFFFu);
+    vertex(3, 110, 110, 0x80FFFFFFu);
+    cmd(0x04, (4u << 16) | 4);
+    vertex(4, 110, 10, 0x80FFFFFFu);               /* a second quad sharing x = 110 */
+    vertex(5, 210, 10, 0x80FFFFFFu);
+    vertex(6, 110, 110, 0x80FFFFFFu);
+    vertex(7, 210, 110, 0x80FFFFFFu);
+    cmd(0x04, (4u << 16) | 4);
+    end_list();
+    const uint32_t once = pixel(20, 20);
+    int twice = 0;
+    for (int y = 10; y < 110; y++)
+        for (int x = 10; x < 210; x++) twice += pixel(x, y) != once;
+    CHECK(once != EMPTY && twice == 0, "blended strips draw each pixel once: %d differ from 0x%08X",
+          twice, once);
+    CHECK(pixel(210, 50) == EMPTY && pixel(50, 110) == EMPTY, "far edges are exclusive");
 }
 
 /* The backend interface itself. The software path is the reference every other
@@ -346,6 +551,56 @@ static void test_textured_sprite(void) {
     end_list();
     CHECK(pixel(5, 3) == texel_id(2, 1), "2x scaled: pixel (5,3) is texel (2,1): 0x%08X", pixel(5, 3));
 
+    /* The same with TFLT linear: pixel (3,3) samples at (1.75, 1.75), between
+     * texels (1..2, 1..2) with weights 12/16 and 4/16: (18,19,34,35) -> 22. */
+    psp_ge_reset();
+    clear_fb();
+    begin_tex_list(3, 2, 2, 0);
+    cmd(0xC6, (1u << 8) | 1u);
+    tvertex(0, 0, 0, 0, 0, 0xFFFFFFFFu);
+    tvertex(1, 8, 8, 4, 4, 0xFFFFFFFFu);
+    cmd(0x04, (6u << 16) | 2);
+    end_list();
+    CHECK(pixel(3, 3) == 0xFF161616u, "2x bilinear: pixel (3,3) blends four texels: 0x%08X", pixel(3, 3));
+
+    /* Minify linear only: the magnified sprite stays nearest... */
+    psp_ge_reset();
+    clear_fb();
+    begin_tex_list(3, 2, 2, 0);
+    cmd(0xC6, 1u);
+    tvertex(0, 0, 0, 0, 0, 0xFFFFFFFFu);
+    tvertex(1, 8, 8, 4, 4, 0xFFFFFFFFu);
+    cmd(0x04, (6u << 16) | 2);
+    end_list();
+    CHECK(pixel(3, 3) == texel_id(1, 1), "2x, minify-only filter: nearest: 0x%08X", pixel(3, 3));
+
+    /* ...and a half-size one blends: pixel (0,0) samples at (1, 1), the
+     * middle of texels (0..1, 0..1): (1,2,17,18) -> 9. */
+    psp_ge_reset();
+    clear_fb();
+    begin_tex_list(3, 2, 2, 0);
+    cmd(0xC6, 1u);
+    tvertex(0, 0, 0, 0, 0, 0xFFFFFFFFu);
+    tvertex(1, 2, 2, 4, 4, 0xFFFFFFFFu);
+    cmd(0x04, (6u << 16) | 2);
+    end_list();
+    CHECK(pixel(0, 0) == 0xFF090909u, "half size, minify filter: blends four texels: 0x%08X", pixel(0, 0));
+
+    /* Linear at 1:1 lands on texel centres: the same as nearest. */
+    psp_ge_reset();
+    clear_fb();
+    begin_tex_list(3, 2, 2, 0);
+    cmd(0xC6, (1u << 8) | 1u);
+    tvertex(0, 10, 20, 0, 0, 0xFFFFFFFFu);
+    tvertex(1, 14, 24, 4, 4, 0xFFFFFFFFu);
+    cmd(0x04, (6u << 16) | 2);
+    end_list();
+    bad = 0;
+    for (int y = 0; y < 4; y++)
+        for (int x = 0; x < 4; x++)
+            if (pixel(10 + x, 20 + y) != texel_id(x, y)) bad++;
+    CHECK(bad == 0, "1:1 bilinear sprite: %d of 16 texels wrong", bad);
+
     /* Modulate: a half-grey vertex colour halves each channel. */
     psp_ge_reset();
     clear_fb();
@@ -433,7 +688,7 @@ static void test_alpha_test_and_blend(void) {
     cmd(0x04, (6u << 16) | 2);
     end_list();
     CHECK(pixel(0, 0) == 0xFFFF0000u, "alpha test drops alpha-0 texel: 0x%08X", pixel(0, 0));
-    CHECK(pixel(1, 0) == 0x800000FFu, "alpha test keeps alpha-128 texel: 0x%08X", pixel(1, 0));
+    CHECK(pixel(1, 0) == 0xFF0000FFu, "alpha test keeps alpha-128 texel, not its alpha: 0x%08X", pixel(1, 0));
 
     /* SRC_ALPHA, ONE_MINUS_SRC_ALPHA, ADD: half red over blue. */
     psp_ge_reset();
@@ -470,7 +725,7 @@ static void test_clear_mode_and_scissor(void) {
     end_list();
     CHECK(pixel(0, 0) == 0xFF123456u, "clear mode writes the vertex colour: 0x%08X", pixel(0, 0));
     CHECK(pixel(2, 2) == 0xFF00FF00u, "inside the scissor is textured: 0x%08X", pixel(2, 2));
-    CHECK(pixel(5, 5) == 0, "outside the scissor is untouched: 0x%08X", pixel(5, 5));
+    CHECK(pixel(5, 5) == EMPTY, "outside the scissor is untouched: 0x%08X", pixel(5, 5));
     CHECK(pixel(1, 1) == 0xFF123456u, "scissor kept the clear at (1,1): 0x%08X", pixel(1, 1));
 
     /* A depth-only clear (bit 10) leaves the colour buffer alone. */
@@ -511,7 +766,7 @@ static void test_framebuffer_is_vram_relative(void) {
     end_list();
 
     uint32_t got = psp_read32(PSP_VRAM_BASE + ram_probe);
-    CHECK(got == 0xFF00FF00u, "relative FBP draws into VRAM at 0x%08X: 0x%08X",
+    CHECK((got & 0xFFFFFFu) == 0x00FF00u, "relative FBP draws into VRAM at 0x%08X: 0x%08X",
           PSP_VRAM_BASE + ram_probe, got);
     if (ram_ok)
         CHECK(psp_read32(ram_probe) == 0x12345678u,
@@ -602,6 +857,67 @@ static void test_samples_at_pixel_centres(void) {
     CHECK(bad == 0, "every row samples its own texel row: %d wrong, first in row %d", bad, first);
 }
 
+/* One float-position, 8888-colour through-mode vertex: 16 bytes. */
+#define VTYPE_2DF ((7u << 2) | (3u << 7) | (1u << 23))
+static void subvertex(int idx, float x, float y, uint32_t rgba) {
+    const uint32_t a = VERTS + (uint32_t)idx * 16;
+    union { float f; uint32_t u; } cx = { x }, cy = { y };
+    psp_write32(a, rgba);
+    psp_write32(a + 4, cx.u);
+    psp_write32(a + 8, cy.u);
+    psp_write32(a + 12, 0);
+}
+
+/* Positions are 12.4, sampled 7/16 into each pixel (PPSSPP's rules). */
+static void test_subpixel(void) {
+    /* A sprite draws the pixels whose centre (x + 0.5) lies within its
+     * corners, both included: 10.5 .. 20.5 covers pixels 10 to 20. */
+    psp_ge_reset();
+    clear_fb();
+    begin_list();
+    cmd(0x12, VTYPE_2DF);
+    subvertex(0, 10.5f, 5.0f, 0xFF0000FFu);
+    subvertex(1, 20.5f, 8.0f, 0xFF0000FFu);
+    cmd(0x04, (6u << 16) | 2);
+    end_list();
+    CHECK(pixel(10, 6) == 0xFF0000FFu && pixel(20, 6) == 0xFF0000FFu, "half-pixel sprite ends: %08X %08X",
+          pixel(10, 6), pixel(20, 6));
+    CHECK(pixel(9, 6) == EMPTY && pixel(21, 6) == EMPTY, "half-pixel sprite outside: %08X %08X",
+          pixel(9, 6), pixel(21, 6));
+
+    /* Two triangles sharing a diagonal, corners off the pixel grid, added
+     * together: a pixel drawn twice turns yellow, one missed stays black. The
+     * corners land on 10.25, 50.875, 10.6875 and 40.1875 (16ths, truncated),
+     * so sample points x + 7/16 cover columns 10-50 and rows 11-39 exactly. */
+    psp_ge_reset();
+    clear_fb();
+    begin_list();
+    cmd(0x12, VTYPE_2DF);
+    cmd(0x21, 1);                                  /* ABE */
+    cmd(0xDF, 10u | (10u << 4));                   /* ALPHA: SFIX + DFIX */
+    cmd(0xE0, 0xFFFFFF);
+    cmd(0xE1, 0xFFFFFF);
+    subvertex(0, 10.3f, 10.7f, 0xFF0000FFu);
+    subvertex(1, 50.9f, 10.7f, 0xFF0000FFu);
+    subvertex(2, 50.9f, 40.2f, 0xFF0000FFu);
+    subvertex(3, 10.3f, 10.7f, 0xFF00FF00u);
+    subvertex(4, 50.9f, 40.2f, 0xFF00FF00u);
+    subvertex(5, 10.3f, 40.2f, 0xFF00FF00u);
+    cmd(0x04, (3u << 16) | 6);
+    end_list();
+    int twice = 0, missed = 0, stray = 0;
+    for (int y = 5; y < 46; y++)
+        for (int x = 5; x < 56; x++) {
+            const uint32_t p = pixel(x, y);
+            const int in = x >= 10 && x <= 50 && y >= 11 && y <= 39;
+            if (p == 0xFF00FFFFu) twice++;
+            else if (in && p == EMPTY) missed++;
+            else if (!in && p != EMPTY) stray++;
+        }
+    CHECK(!twice && !missed && !stray, "shared subpixel edge: %d drawn twice, %d missed, %d outside",
+          twice, missed, stray);
+}
+
 /* A PRIM leaves the vertex pointer after what it used, so a second PRIM with
  * no VADDR continues from there; with an index type, vertices come through
  * the index list instead and IADDR advances. */
@@ -682,6 +998,9 @@ int main(void) {
     test_winding();
     test_clipping();
     test_transformed_quad();
+    test_near_clip();
+    test_perspective_texture();
+    test_lines_and_points();
     test_triangle_strip();
     test_framebuffer_is_vram_relative();
     test_textured_sprite();
@@ -691,6 +1010,7 @@ int main(void) {
     test_dxt1();
     test_depth();
     test_samples_at_pixel_centres();
+    test_subpixel();
     test_vertex_flow();
     test_lighting();
     test_backend_selection();

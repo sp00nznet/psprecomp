@@ -19,11 +19,15 @@
  * coordinates in texels (through mode addresses texels directly). Colours
  * here and below are 0xAABBGGRR, the GE's own byte order. */
 typedef struct {
-    int      x, y;
+    int      x, y;           /* 12.4 fixed point (1/16 pixel), as the GE
+                                rasterizes: pixel = x / 16 */
     float    z;              /* depth, 0..65535 */
     uint32_t rgba;
     float    u, v;
-    int      behind;         /* behind the eye: triangles using it are dropped */
+    int      behind;         /* behind the eye: the interpreter clips triangles
+                                that use it, so a backend only drops strays */
+    float    w;              /* clip-space w of a transformed vertex, for
+                                perspective-correct u and v; 0 in through mode */
 } psp_vertex;
 
 /* GE primitive types, from the PRIM argument's type field. */
@@ -62,6 +66,8 @@ typedef struct {
     int      tex_fmt;        /* TPSM */
     int      tex_swizzle;    /* TMODE bit 0 */
     int      tex_clamp_u, tex_clamp_v;   /* TWRAP */
+    int      tex_min_linear; /* TFLT bit 0: minify bilinearly (mipmap bits ignored) */
+    int      tex_mag_linear; /* TFLT bit 8: magnify bilinearly */
     int      tex_func;       /* TFUNC bits 0-2 */
     int      tex_alpha;      /* TFUNC bit 8: texture alpha is used */
     int      tex_double;     /* TFUNC bit 16: colour doubling */
