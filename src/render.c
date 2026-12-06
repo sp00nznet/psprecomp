@@ -420,6 +420,10 @@ static uint32_t blend(const psp_draw_state *st, uint32_t s, uint32_t d, int dith
 
 static uint32_t add_rgb(uint32_t c, int n) { return rgba((int)R(c) + n, (int)G(c) + n, (int)B(c) + n, (int)A(c)); }
 
+/* The GE draws within 1024 x 1024 pixels (10-bit scissor and region): render
+ * targets past the 480 x 272 a screen shows, a 512 x 512 texture say. */
+#define DRAW_MAX 1024
+
 /* ---- software backend ---------------------------------------------------- */
 
 static int sw_init(int w, int h) { (void)w; (void)h; return 0; }
@@ -440,9 +444,11 @@ static uint32_t g_zp_addr;
 
 static void sw_buffers(const psp_draw_state *st) {
     const uint32_t bytes = g_fb_fmt == 3 ? 4u : 2u;
-    g_fbp = g_fb_addr && g_fb_stride ? psp_mem_ptr(g_fb_addr, (271u * g_fb_stride + 480u) * bytes) : NULL;
+    /* The rows and columns the scissor lets the draw reach. */
+    const uint32_t rows = st->sc_y1 > 0 ? (uint32_t)st->sc_y1 : 0u, cols = st->sc_x1 >= 0 ? (uint32_t)st->sc_x1 + 1u : 0u;
+    g_fbp = g_fb_addr && g_fb_stride ? psp_mem_ptr(g_fb_addr, (rows * g_fb_stride + cols) * bytes) : NULL;
     g_zp_addr = st->zaddr;
-    g_zp = st->zaddr && st->zbw > 0 ? psp_mem_ptr(st->zaddr, (271u * (uint32_t)st->zbw + 480u) * 2u) : NULL;
+    g_zp = st->zaddr && st->zbw > 0 ? psp_mem_ptr(st->zaddr, (rows * (uint32_t)st->zbw + cols) * 2u) : NULL;
 }
 
 /* A 16- or 32-bit pixel of a buffer at guest address `at`, `p` its pointer for `base`. */
@@ -546,7 +552,7 @@ static void fb_write(uint32_t at, uint32_t c, uint32_t mask) {
 static void fragment(const psp_draw_state *st, int x, int y, uint32_t c, float u, float v, float zf,
                      float fog, int sel) {
     if (!g_fb_addr || !g_fb_stride) return;
-    if (x < 0 || y < 0 || x >= 480 || y >= 272) return;
+    if (x < 0 || y < 0 || x >= DRAW_MAX || y >= DRAW_MAX) return;
     if (x < st->sc_x0 || x > st->sc_x1 || y < st->sc_y0 || y > st->sc_y1) return;
 
     const uint32_t bytes = g_fb_fmt == 3 ? 4u : 2u;
@@ -665,8 +671,8 @@ static void sw_tri(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c
     miny = px_floor(miny); maxy = px_floor(maxy);
     if (minx < 0) minx = 0;
     if (miny < 0) miny = 0;
-    if (maxx > 479) maxx = 479;
-    if (maxy > 271) maxy = 271;
+    if (maxx > DRAW_MAX - 1) maxx = DRAW_MAX - 1;
+    if (maxy > DRAW_MAX - 1) maxy = DRAW_MAX - 1;
     if (minx < st->sc_x0) minx = st->sc_x0;     /* fragment() drops what is outside anyway */
     if (miny < st->sc_y0) miny = st->sc_y0;
     if (maxx > st->sc_x1) maxx = st->sc_x1;
@@ -778,7 +784,7 @@ static void sw_line(const psp_vertex *a, const psp_vertex *b, const psp_draw_sta
     if (dy < 0 && dy >= -SUB) dy++;
     const double x0 = a->x > b->x ? a->x - 1.0 : a->x, y0 = a->y > b->y ? a->y - 1.0 : a->y;
     double lo = 0, hi = (double)steps;   /* only the steps that can land on screen */
-    if (!line_span(x0, dx, steps, 480 * SUB, &lo, &hi) || !line_span(y0, dy, steps, 272 * SUB, &lo, &hi)) return;
+    if (!line_span(x0, dx, steps, DRAW_MAX * SUB, &lo, &hi) || !line_span(y0, dy, steps, DRAW_MAX * SUB, &lo, &hi)) return;
     const int sel = tex_sel(st, (b->u - a->u) / (float)steps, (b->v - a->v) / (float)steps, b->w > 0 ? b->w : 1.0f);
     for (int64_t i = (int64_t)lo; (double)i < hi; i++) {
         const float t = (float)i / (float)steps;
