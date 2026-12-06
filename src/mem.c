@@ -3,12 +3,39 @@
 #include "psprecomp/mem.h"
 #include "psprecomp/dispatch.h"
 #include "psprecomp/cpu.h"
+#include "psprecomp/render.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 
 psp_memory psp_mem;
 uint64_t   psp_mem_bad_access;
+psp_vram_traffic psp_mem_vram;
+
+/* Thread-local: a shared counter raised by the window thread would hide the
+ * game's accesses meanwhile, and racing ++/-- could leave it stuck. */
+#ifdef _MSC_VER
+static __declspec(thread) int g_vram_quiet;
+#else
+static _Thread_local int g_vram_quiet;
+#endif
+void psp_mem_vram_quiet(int delta) { g_vram_quiet += delta; }
+
+_Static_assert(PSP_VRAM_SIZE >> 16 <= 32, "one page bit per 64 KB of VRAM");
+
+static void note_vram(uint32_t addr, uint32_t width, int write) {
+    uint32_t off = (addr & PSP_ADDR_MASK) - PSP_VRAM_BASE;
+    if (off >= PSP_VRAM_SPAN || g_vram_quiet) return;
+    off &= PSP_VRAM_SIZE - 1;                     /* a mirror: the VRAM it shows */
+    psp_render_vram_access(PSP_VRAM_BASE + off, width, write);   /* before the read: a GPU backend downloads */
+    if (write) {
+        if (!psp_mem_vram.writes++) psp_mem_vram.wfn = psp_trace_last();
+        psp_mem_vram.wpages |= 1u << (off >> 16);
+    } else {
+        if (!psp_mem_vram.reads++) psp_mem_vram.rfn = psp_trace_last();
+        psp_mem_vram.rpages |= 1u << (off >> 16);
+    }
+}
 
 /* Watch writes to one address. "Which code writes this word" is a question
  * that came up repeatedly and could only be answered by guessing; the write
@@ -125,8 +152,8 @@ void *psp_mem_ptr(uint32_t addr, uint32_t size) {
         if (off + size > PSP_RAM_SIZE) return NULL;   /* straddles the end */
         return psp_mem.ram + off;
     }
-    if (a >= PSP_VRAM_BASE && a < PSP_VRAM_BASE + PSP_VRAM_SIZE) {
-        uint32_t off = a - PSP_VRAM_BASE;
+    if (a >= PSP_VRAM_BASE && a < PSP_VRAM_BASE + PSP_VRAM_SPAN) {
+        uint32_t off = (a - PSP_VRAM_BASE) & (PSP_VRAM_SIZE - 1);     /* and its mirrors */
         if (off + size > PSP_VRAM_SIZE) return NULL;
         return psp_mem.vram + off;
     }
@@ -145,6 +172,7 @@ void *psp_mem_ptr(uint32_t addr, uint32_t size) {
     void *p = psp_mem_ptr(addr, (uint32_t)sizeof(TYPE)); \
     if (!p) { bad_access(addr, 0, (int)sizeof(TYPE)); return 0; }      \
     note_read(addr, (uint32_t)sizeof(TYPE));         \
+    note_vram(addr, (uint32_t)sizeof(TYPE), 0);                              \
     TYPE v;                                          \
     memcpy(&v, p, sizeof v);                         \
     return v;
@@ -158,6 +186,7 @@ float    psp_read_f32(uint32_t addr) { READ_BODY(float)  }
     void *p = psp_mem_ptr(addr, (uint32_t)sizeof(TYPE)); \
     if (!p) { bad_access(addr, 1, (int)sizeof(TYPE)); return; }         \
     note_write(addr, (uint32_t)sizeof(TYPE));                    \
+    note_vram(addr, (uint32_t)sizeof(TYPE), 1);                                          \
     memcpy(p, &val, sizeof(TYPE));
 
 void psp_write8 (uint32_t addr, uint8_t  val) { WRITE_BODY(uint8_t)  }
@@ -168,6 +197,7 @@ void psp_write_f32(uint32_t addr, float  val) { WRITE_BODY(float)    }
 int psp_mem_write_block(uint32_t addr, const void *src, uint32_t len) {
     void *p = psp_mem_ptr(addr, len);
     if (!p) return -1;
+    note_vram(addr, len, 1);
     memcpy(p, src, len);
     return 0;
 }
@@ -175,6 +205,7 @@ int psp_mem_write_block(uint32_t addr, const void *src, uint32_t len) {
 int psp_mem_read_block(void *dst, uint32_t addr, uint32_t len) {
     void *p = psp_mem_ptr(addr, len);
     if (!p) return -1;
+    note_vram(addr, len, 0);
     memcpy(dst, p, len);
     return 0;
 }
