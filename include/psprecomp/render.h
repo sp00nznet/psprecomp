@@ -209,12 +209,20 @@ typedef struct {
      * `size` bytes at `addr`. A backend that keeps pixels elsewhere
      * downloads before a read and uploads after a write. May be NULL. */
     void (*vram_access)(uint32_t addr, uint32_t size, int write);
+
+    /* The host decoded a video frame into `size` bytes at `addr` (RAM or
+     * VRAM): textures read from there are a video's, which a backend may
+     * filter differently or leave out of texture replacement. May be NULL. */
+    void (*video)(uint32_t addr, uint32_t size);
 } psp_render_backend;
 
 /* Reports a CPU access to VRAM to the active backend (see vram_access). Guest
  * accesses are reported by psp_read and psp_write; host code that writes
  * VRAM through psp_mem_ptr calls this itself. */
 void psp_render_vram_access(uint32_t addr, uint32_t size, int write);
+
+/* Reports a decoded video frame to the active backend (see video). */
+void psp_render_video(uint32_t addr, uint32_t size);
 
 /* Select a backend by name ("software", "null", ...). Returns 0 on success,
  * -1 if the name is unknown, leaving the current backend in place. */

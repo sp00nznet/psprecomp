@@ -920,6 +920,10 @@ void psp_render_vram_access(uint32_t addr, uint32_t size, int write) {
     if (g_backend->vram_access) g_backend->vram_access(addr, size, write);
 }
 
+void psp_render_video(uint32_t addr, uint32_t size) {
+    if (g_backend->video) g_backend->video(addr, size);
+}
+
 int psp_render_select(const char *name) {
     static const psp_render_backend *const all[] = {
         &psp_render_software, &psp_render_null
