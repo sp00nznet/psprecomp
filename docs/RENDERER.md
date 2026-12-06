@@ -110,34 +110,45 @@ What a backend other than software relies on:
 
 | Backend | State | Notes |
 |---|---|---|
-| **software** | Working | The reference. Triangles, strips, fans, sprites, lines and points; perspective-correct texture coordinates for transformed vertices; textures (all formats including DXT, swizzle, CLUTs) through the shared `psp_tex_fetch()`; texture function, alpha test, fog, colour test, stencil test and operations (on the framebuffer's alpha), depth test, blend, dithering, logic ops, write masks, clear mode, scissor, drawing region, depth range, back-face culling, in the order of PPSSPP's software renderer; lighting, indexed drawing, vertex morphing and skinning in the interpreter; 12.4 subpixel positions with PPSSPP's sample points and edge rules. Tests assert pixel positions and colours. Not yet: see [Not yet built](#not-yet-built). No GPU, no dependencies, runs in CI. |
+| **software** | Working | The reference. Triangles, strips, fans, sprites, lines and points; perspective-correct texture coordinates for transformed vertices; textures (all formats including DXT, swizzle, CLUTs) through the shared `psp_tex_fetch()`; texture function, alpha test, fog, colour test, stencil test and operations (on the framebuffer's alpha), depth test, blend, dithering, logic ops, write masks, clear mode, scissor, drawing region, depth range, back-face culling, in the order of PPSSPP's software renderer; lighting, indexed drawing, vertex morphing and skinning in the interpreter; 12.4 subpixel positions with PPSSPP's sample points and edge rules. Tests assert pixel positions and colours. Added later, for other games: see [Later GE features](#later-ge-features). No GPU, no dependencies, runs in CI. |
 | **null** | Working | Counts primitives, draws nothing. What the bring-up host uses when the question is "did it ask to draw". |
 | **sdl3-vulkan** | Not started | The intended presentation path. See below. |
 
-## Not yet built
+## Later GE features
 
-GE features neither the interpreter nor the software backend handles yet. Persona sends
-none of them past its library's start-up, so they wait for a game that does; each needs
-the same treatment as the rest: PPSSPP's rule, a `test_raster.c` case, and a comparison
-with PPSSPP's output.
+Every GE feature of PPSSPP's software renderer now has its rule here; what remains is the
+interface work at the end. These were added later; the title tested so far uses none of them
+but the finish callback. Each follows PPSSPP's rules and has a `test_raster` case, but no game that
+uses them has been compared with PPSSPP's output yet:
 
-| Feature | Commands | Today |
-|---|---|---|
-| Bezier and spline patches | BEZIER 0x05, SPLINE 0x06, PSUB 0x36 | Counted, not drawn |
-| Mip levels and per-pixel filter choice | TBP1-7, TBW1-7, TSIZE1-7, TFLT mip modes, TLEVEL 0xC8 | Level 0 only; one filter per primitive |
-| Texture projection and environment mapping | TMAP 0xC0, TEXSHADELS 0xC1, TMS/TMATRIX 0x40-0x41 | UV mapping only |
-| Bounding-box test | BBOX 0x07, BJUMP 0x09 | Never jumps: the enclosed draws always run |
-| Signals and finish callbacks | SIGNAL 0x0E, `sceGeSetCallback` | Ignored |
-| Fog with an infinite or NaN FOG1/FOG2 | FOG1 0xCD, FOG2 0xCE | PPSSPP special-cases these; plain arithmetic here |
-
-The colour test, the stencil test and its operations, logic ops and the write masks
-follow PPSSPP's rules and have `test_raster` cases (`test_pixel_ops`), as do block
-transfers (TRXKICK, `test_block_transfer`: rows copied as if through a temporary, each
-destination row reported to the backend as written; a row past the end of memory is
-skipped and counted, where PPSSPP wraps it through VRAM's mirrors) and skinning
-(`test_skinning`: up to eight bone matrices, after morphing, in plain float where the GE
-rounds each product and sum to float24). No game that uses them has been compared with
-PPSSPP's output yet.
+- **Colour test, stencil test and operations, logic ops, write masks** (`test_pixel_ops`).
+- **Block transfers** (TRXKICK, `test_block_transfer`): rows copied as if through a
+  temporary, each destination row reported to the backend as written. A row past the end of
+  memory is skipped and counted, where PPSSPP wraps it through VRAM's mirrors.
+- **Skinning** (`test_skinning`): up to eight bone matrices, after morphing, in plain float
+  where the GE rounds each product and sum to float24.
+- **Bounding-box test** (BBOX and BJUMP, `test_bbox`): the vertices are transformed as a
+  draw's would be and tested against the drawing area grown by a pixel; near and far only
+  with CLIPENABLE.
+- **Fog with an infinite or NaN FOG1 or FOG2** (`psp_fog`, `test_fog_inf`).
+- **Signals and callbacks** (`test_ge_signal`): an END after a SIGNAL carries out its
+  behaviour, jump, call and return included. SIGNAL and FINISH raise the callbacks
+  `sceGeSetCallback` registered, which run at the next interrupt delivery, as the
+  sub-interrupt handlers do. Lists are never paused, so a PAUSE signal only swaps FINISH's
+  callback for the signal's.
+- **Mip levels** (`test_mip`): TBP, TBW and TSIZE 1-7, TMODE's highest level (with TFLT's mipmap bit), TFLT's blend
+  between levels and TEXLEVEL's modes and bias (`psp_tex_select`). In auto mode the texels per
+  pixel are taken per primitive, where PPSSPP takes them per 2x2 pixels (the same on flat
+  mappings); slope mode is per pixel on triangles.
+- **Texture projection and environment mapping** (TMAP, TEXSHADELS, TMATRIX, `test_uv_gen`):
+  the texture matrix gives u, v and `psp_vertex.q` from the position, the UVs or the normal, and
+  u and v are divided by q at each pixel (sprites per corner); environment mapping takes
+  (N.L + 1) / 2 for two lights.
+- **Bezier and spline patches** (BEZIER, SPLINE, PSUB, PPRIM, PFACE, `test_patches`): the
+  control points are tessellated in model space with PPSSPP's cubic weights (open or closed
+  spline edges), then lit and transformed like any vertex; normals come from the two
+  derivatives when the vertex has one or lighting is on. Through-mode patches are counted, not
+  drawn.
 
 Interface work still open for a GPU backend:
 

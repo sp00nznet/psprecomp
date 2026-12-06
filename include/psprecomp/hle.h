@@ -128,6 +128,8 @@ const char *psp_str(uint32_t addr, char *dst, size_t cap);
 /* Added for the power callback slots; the neighbouring codes are corrected on
  * the UMD/RTC branch (their values arrived from the same pspsdk source). */
 #define SCE_KERNEL_ERROR_ILLEGAL_ARGUMENT 0x800200D2
+#define SCE_KERNEL_ERROR_OUT_OF_MEMORY   0x80000022
+#define SCE_KERNEL_ERROR_INVALID_ID      0x80000100
 
 /* ---- the subsystems ------------------------------------------------------ */
 
@@ -148,6 +150,7 @@ uint32_t psp_display_framebuffer(void);
 void psp_ge_init(void);
 void psp_ge_register(void);
 void psp_ge_reset(void);
+void psp_ge_callbacks(void);    /* runs the GE's pending signal and finish callbacks */
 void psp_ge_dump_stats(FILE *out);
 void psp_ge_vram_flip(uint32_t addr, uint32_t width, uint32_t fmt);   /* PSPRECOMP_VRAM_LOG */
 uint64_t psp_ge_command_count(void);

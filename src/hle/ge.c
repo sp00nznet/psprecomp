@@ -24,6 +24,7 @@
  * before any pixel is trusted.
  */
 
+#include "psprecomp/dispatch.h"
 #include "psprecomp/hle.h"
 #include "psprecomp/render.h"
 
@@ -41,6 +42,7 @@
 #define GE_PRIM         0x04
 #define GE_BEZIER       0x05
 #define GE_SPLINE       0x06
+#define GE_BBOX         0x07
 #define GE_JUMP         0x08
 #define GE_BJUMP        0x09
 #define GE_CALL         0x0A
@@ -102,6 +104,15 @@
 #define GE_CLOAD        0xC4
 #define GE_CMODE        0xC5
 #define GE_TFLT         0xC6
+#define GE_TMAP         0xC0
+#define GE_PSUB         0x36
+#define GE_PPRIM        0x37
+#define GE_PFACE        0x38
+#define GE_TEXSHADELS   0xC1
+#define GE_TMS          0x40
+#define GE_TMATRIX      0x41
+#define GE_TLEVEL       0xC8
+#define GE_TSLOPE       0xD0
 #define GE_TWRAP        0xC7
 #define GE_TFUNC        0xC9
 #define GE_TEC          0xCA
@@ -109,7 +120,9 @@
 #define GE_CLEAR        0xD3
 #define GE_SCISSOR1     0xD4
 #define GE_SCISSOR2     0xD5
+#define GE_REGION1      0x15
 #define GE_REGION2      0x16
+#define GE_CLIPENABLE   0x1C
 #define GE_BCE          0x1D
 #define GE_MW0          0x2C
 #define GE_MW7          0x33
@@ -164,11 +177,33 @@ typedef struct {
     uint32_t stall;     /* stop before this address; 0 means "no stall" */
     uint32_t base;      /* GE_BASE: high bits for addresses */
     uint32_t offset;    /* GE_OFFSET_ADDR / GE_ORIGIN_ADDR: added to every address, as PPSSPP's offsetAddr */
-    struct { uint32_t ret, offset; } stack[GE_STACK];   /* CALL: kept across a stall, as PPSSPP's per-list stack */
+    struct { uint32_t ret, offset, base; } stack[GE_STACK];   /* CALL: kept across a stall, as PPSSPP's per-list stack */
     int      sp;
     int      used;
     int      done;
+    int      bbox;      /* BBOX's result for BJUMP; false at the list's start */
+    int      cbid;      /* sceGeSetCallback's id given at enqueue */
+    uint32_t signal;    /* the last SIGNAL+END's behaviour, which decides FINISH's callback */
+    uint32_t token;     /* and its token */
 } ge_queue;
+
+/* sceGeSetCallback's slots (PPSSPP's sceGe: 16), and the callbacks raised by
+ * SIGNAL and FINISH, waiting for the next interrupt delivery (intrman.c):
+ * func(token, arg, address after the END). */
+static struct { uint32_t sig_func, sig_arg, fin_func, fin_arg; int used; } g_cb[16];
+static struct { uint32_t func, a0, a1, a2; } g_pend[64];
+static int g_npend;
+
+static void raise_cb(const ge_queue *q, int finish, uint32_t token, uint32_t next) {
+    if (q->cbid < 0 || q->cbid >= 16 || !g_cb[q->cbid].used) return;
+    const uint32_t func = finish ? g_cb[q->cbid].fin_func : g_cb[q->cbid].sig_func;
+    const uint32_t arg  = finish ? g_cb[q->cbid].fin_arg : g_cb[q->cbid].sig_arg;
+    if (!func || g_npend == (int)(sizeof g_pend / sizeof g_pend[0])) return;
+    g_pend[g_npend].func = func;
+    g_pend[g_npend].a0 = token & 0xFFFF;
+    g_pend[g_npend].a1 = arg;
+    g_pend[g_npend++].a2 = next;
+}
 
 static ge_queue g_queue[MAX_QUEUES];
 static uint32_t g_next_id;
@@ -185,7 +220,8 @@ static uint64_t g_unsupported;     /* vertices in a format we do not read */
 static psp_draw_state g_ds;
 static psp_draw_state g_ds_last;   /* the last primitive's, for its id */
 static int g_clut_loaded;          /* a CLOAD since the last primitive */
-static uint32_t g_tbp, g_tbw, g_cbp, g_psm;
+static uint32_t g_tbp_l[8], g_tbw_l[8], g_cbp, g_psm;     /* TBP0-7, TBW0-7 as sent */
+static uint32_t g_tmode, g_tflt;    /* TMODE, TFLT as sent: both decide tex_levels */
 static uint32_t g_trx[8];           /* TRXSBP, TRXSBW, TRXDBP, TRXDBW, TRXPOS, TRXDPOS, -, TRXSIZE */
 static uint8_t  g_clut[2048];      /* the GE's CLUT cache, filled by CLOAD (up to 2016 bytes); clut_entry reads up to 2 KB */
 /* A vertex with no colour takes the material colour: AMC's RGB, AMA's alpha. */
@@ -206,8 +242,12 @@ static uint32_t g_zbp, g_zbw;
 static float g_morph[8];                /* MW0-7: weights of a morphed vertex's sets */
 static float g_bone[96];                /* BONE: eight 4x3 bone matrices, column by column */
 static uint32_t g_bone_at;              /* BOFS: where the next BONE goes */
-/* The scissor's far corner as set, and REGION2's: drawing stops at the nearer. */
-static int g_sc_x1, g_sc_y1, g_rg_x2, g_rg_y2;
+/* The scissor's far corner as set, and REGION2's: drawing stops at the nearer.
+ * REGION1's near corner only matters to BBOX. */
+static int g_sc_x1, g_sc_y1, g_rg_x2, g_rg_y2, g_rg_x1, g_rg_y1;
+static int g_depth_clip;                /* CLIPENABLE: BBOX also tests near and far */
+static uint32_t g_patch_div;            /* PSUB: steps across a patch in u (bits 0-6) and v (8-14) */
+static int g_patch_prim, g_patch_face;  /* PPRIM, PFACE */
 
 /* The transform pipeline. Matrices are uploaded one float per command, column
  * by column: world and view are 4x3 (the last column is the translation),
@@ -217,6 +257,9 @@ static struct {
     psp_xform m;                        /* matrices, viewport and offset */
     int   wi, vi, pi;
     float uscale, vscale, uoff, voff;
+    float tgen[12];                     /* TMATRIX, 4x3 column by column */
+    int   ti;
+    int   uvgen, uvproj, ls0, ls1;      /* TMAP modes, TEXSHADELS' lights */
     uint64_t behind;                    /* vertices behind the eye */
 } g_xf;
 
@@ -365,18 +408,25 @@ static struct {
     uint64_t lists;
     uint64_t finishes;
     uint64_t transfers, transfer_rows_skipped;  /* TRXKICK */
+    uint64_t bboxes, bjumps;                    /* BBOX tests, and BJUMPs taken */
+    uint64_t signals, callbacks, callbacks_unresolved;
+    uint64_t patches;                           /* BEZIER and SPLINE */
     uint64_t op_count[256];     /* undecoded commands, by opcode */
     uint32_t op_last[256];      /* and the last argument each one carried */
 } g_ge;
 
 void psp_ge_reset(void) {
     memset(g_queue, 0, sizeof g_queue);
+    memset(g_cb, 0, sizeof g_cb);
+    g_npend = 0;
     memset(&g_ge, 0, sizeof g_ge);
     memset(&g_ds, 0, sizeof g_ds);
     memset(&g_ds_last, 0, sizeof g_ds_last);
     g_clut_loaded = 0;
     memset(g_clut, 0, sizeof g_clut);
-    g_tbp = g_tbw = g_cbp = 0;
+    memset(g_tbp_l, 0, sizeof g_tbp_l);
+    memset(g_tbw_l, 0, sizeof g_tbw_l);
+    g_cbp = g_tmode = g_tflt = 0;
     g_psm = 3;
     g_material = 0xFFFFFFFFu;
     g_ds.clut = g_clut;
@@ -384,10 +434,15 @@ void psp_ge_reset(void) {
     g_ds.atest_func = 1;
     g_ds.atest_mask = 0xFF;
     g_ds.tex_w = g_ds.tex_h = 1;
+    for (int l = 0; l < 8; l++) g_ds.tex_mip_w[l] = g_ds.tex_mip_h[l] = 1;
     g_ds.tex_alpha = 1;
     g_ds.sc_x1 = g_sc_x1 = 479;
     g_ds.sc_y1 = g_sc_y1 = 271;
     g_rg_x2 = g_rg_y2 = 1023;
+    g_rg_x1 = g_rg_y1 = 0;
+    g_depth_clip = 0;
+    g_patch_div = 0;
+    g_patch_prim = g_patch_face = 0;
     g_ds.maxz = 0xFFFF;
     g_ds.zwrite = 1;
     memset(&g_lt, 0, sizeof g_lt);
@@ -423,6 +478,15 @@ void psp_ge_dump_stats(FILE *out) {
                 fprintf(out, "      0x%02X x%-8llu last arg 0x%06X\n", i,
                         (unsigned long long)g_ge.op_count[i], g_ge.op_last[i]);
     }
+    if (g_ge.bboxes)
+        fprintf(out, "    bounding boxes: %llu tested, %llu skipped by BJUMP\n",
+                (unsigned long long)g_ge.bboxes, (unsigned long long)g_ge.bjumps);
+    if (g_ge.signals || g_ge.callbacks || g_ge.callbacks_unresolved)
+        fprintf(out, "    signals: %llu; callbacks run: %llu (%llu not recompiled functions)\n",
+                (unsigned long long)g_ge.signals, (unsigned long long)g_ge.callbacks,
+                (unsigned long long)g_ge.callbacks_unresolved);
+    if (g_ge.patches)
+        fprintf(out, "    Bezier and spline patches: %llu\n", (unsigned long long)g_ge.patches);
     if (g_ge.transfers)
         fprintf(out, "    block transfers: %llu (%llu rows outside memory skipped)\n",
                 (unsigned long long)g_ge.transfers, (unsigned long long)g_ge.transfer_rows_skipped);
@@ -560,6 +624,67 @@ static void morph_color16(uint32_t c, int fmt, float w, float col[4]) {
                                    : 255.0f);
 }
 
+/* TMAP's other two ways to texture coordinates (PPSSPP's TransformUnit and
+ * Lighting): mode 1 multiplies a source by TMATRIX into s, t and q -- the
+ * model position, the vertex's own UVs, its normal normalised, or its normal
+ * as is -- and mode 2 (environment, or shade, mapping) takes each of
+ * TEXSHADELS' two lights' (N.L + 1) / 2 with the world normal, the light's
+ * position used as a direction whatever its type. RNORM reverses the normal
+ * in both. UV scale and offset don't apply. A vertex without a normal has a
+ * zero one here. */
+static void uv_gen(const float p[3], const float n[3], int has_nrm, float raw_u, float raw_v, psp_vertex *out) {
+    const float sign = g_lt.rnorm ? -1.0f : 1.0f;
+    if (g_xf.uvgen == 1) {
+        float src[4] = { p[0], p[1], p[2], 1.0f };
+        if (g_xf.uvproj == 1) { src[0] = raw_u; src[1] = raw_v; src[2] = 0; }
+        else if (g_xf.uvproj >= 2) {
+            for (int k = 0; k < 3; k++) src[k] = has_nrm ? sign * n[k] : 0.0f;
+            if (g_xf.uvproj == 2) norm3(src);
+        }
+        const float *M = g_xf.tgen;
+        float stq[3];
+        for (int r = 0; r < 3; r++) stq[r] = src[0] * M[r] + src[1] * M[3 + r] + src[2] * M[6 + r] + src[3] * M[9 + r];
+        out->u = stq[0] * (float)g_ds.tex_w;
+        out->v = stq[1] * (float)g_ds.tex_h;
+        out->q = stq[2];
+        return;
+    }
+    const float *W = g_xf.m.world;
+    float wn[3];
+    for (int r = 0; r < 3; r++)
+        wn[r] = has_nrm ? sign * (W[r] * n[0] + W[3 + r] * n[1] + W[6 + r] * n[2]) : 0.0f;
+    const float len2 = wn[0] * wn[0] + wn[1] * wn[1] + wn[2] * wn[2];
+    if (len2 > 0 && isfinite(len2)) norm3(wn);
+    else { wn[0] = wn[1] = 0; wn[2] = 1; }   /* zero or infinite: PPSSPP's NormalizeOr001 */
+    float st[2];
+    for (int k = 0; k < 2; k++) {
+        const int l = k ? g_xf.ls1 : g_xf.ls0;
+        float L[3] = { g_lt.pos[l][0], g_lt.pos[l][1], g_lt.pos[l][2] };
+        if (norm3(L) == 0) { L[0] = L[1] = 0; L[2] = 1; }
+        st[k] = (L[0] * wn[0] + L[1] * wn[1] + L[2] * wn[2] + 1.0f) / 2.0f;
+    }
+    out->u = st[0] * (float)g_ds.tex_w;
+    out->v = st[1] * (float)g_ds.tex_h;
+}
+
+/* A model-space vertex (after morphing and skinning) on to the backend's:
+ * generated texture coordinates, lighting, the transform, fog and the
+ * projection. `out` already has its colour and texture coordinates. */
+static void transform_vertex(const float pos[3], float nrm[3], int has_nrm, float raw_u, float raw_v,
+                             psp_vertex *out) {
+    if (g_xf.uvgen == 1 || g_xf.uvgen == 2) uv_gen(pos, nrm, has_nrm, raw_u, raw_v, out);
+    if (g_lt.enable) {
+        /* After skinning: PPSSPP's ApplyGESkinning skins only a normal the vertex has. */
+        if (!has_nrm) nrm[2] = 1;
+        out->rgba = light_vertex(pos, nrm, out->rgba);
+    }
+    memcpy(out->pos, pos, sizeof out->pos);
+    float vz;
+    to_clip(pos, out->clip, &vz);
+    if (g_ds.fog) out->fog = psp_fog(&g_xf.m, vz);
+    if (!psp_project(&g_xf.m, out->clip, out)) { out->behind = 1; g_xf.behind++; }
+}
+
 /* One vertex of `morphs` sets, `onesize` bytes apart. A single set is read as
  * it is; more are summed with the MW0-7 weights, each component, as PPSSPP's
  * morph decoders do. */
@@ -616,7 +741,7 @@ static int read_vertex(uint32_t addr, uint32_t vtype, int onesize, int wgt_off, 
         /* Through mode's 16-bit depth is unsigned. */
         if (through && VT_POS(vtype) == 2) p[2] = (float)psp_read16(a + (uint32_t)pos_off + 4);
         for (int k = 0; k < 3; k++) pos[k] += p[k] * wp;
-        if (g_lt.enable && nrm_off >= 0) {
+        if ((g_lt.enable || g_xf.uvgen) && nrm_off >= 0) {
             float n[3];
             read3(a + (uint32_t)nrm_off, (int)VT_NORMAL(vtype), 0, n);
             for (int k = 0; k < 3; k++) nrm[k] += n[k] * w;
@@ -630,7 +755,9 @@ static int read_vertex(uint32_t addr, uint32_t vtype, int onesize, int wgt_off, 
             out->rgba |= (uint32_t)(c >= 255.0f ? 255 : c > 0.0f ? (int)c : 0) << (8 * k);
         }
     }
-    if (tex_off >= 0 && !through) {     /* normalised, scaled, then in texels */
+    const float raw_u = out->u, raw_v = out->v;
+    out->q = 1;
+    if (tex_off >= 0 && !through && g_xf.uvgen != 1 && g_xf.uvgen != 2) {     /* normalised, scaled, then in texels */
         out->u = (out->u * g_xf.uscale + g_xf.uoff) * (float)g_ds.tex_w;
         out->v = (out->v * g_xf.vscale + g_xf.voff) * (float)g_ds.tex_h;
     }
@@ -648,16 +775,7 @@ static int read_vertex(uint32_t addr, uint32_t vtype, int onesize, int wgt_off, 
         return 1;
     }
     if (wgt_off >= 0) skin(wgt, (int)VT_WEIGHTS(vtype), pos, nrm);
-    if (g_lt.enable) {
-        /* After skinning: PPSSPP's ApplyGESkinning skins only a normal the vertex has. */
-        if (nrm_off < 0) nrm[2] = 1;
-        out->rgba = light_vertex(pos, nrm, out->rgba);
-    }
-    memcpy(out->pos, pos, sizeof out->pos);
-    float vz;
-    to_clip(pos, out->clip, &vz);
-    if (g_ds.fog) out->fog = (vz + g_xf.m.fog_end) * g_xf.m.fog_slope;
-    if (!psp_project(&g_xf.m, out->clip, out)) { out->behind = 1; g_xf.behind++; }
+    transform_vertex(pos, nrm, nrm_off >= 0, raw_u, raw_v, out);
     return 1;
 }
 
@@ -749,6 +867,24 @@ void psp_ge_vram_flip(uint32_t addr, uint32_t width, uint32_t fmt) {
     m->rpages = m->wpages = 0;
 }
 
+/* Hands assembled primitives to the backend with the draw state. A new id
+ * when the state differs from the last primitive's; CLOAD changes the CLUT's
+ * bytes behind the same pointer, so it forces one. */
+static void submit(int type, const psp_vertex *v, int n, uint32_t first) {
+    g_ds.tex_proj = !VT_THROUGH(g_ge.vtype) && g_xf.uvgen == 1;
+    g_ds.xf = NULL;
+    g_ds.vaddr = 0;
+    g_ds.id = g_ds_last.id;
+    if (g_clut_loaded || memcmp(&g_ds, &g_ds_last, sizeof g_ds)) {
+        g_ds.id++;
+        g_ds_last = g_ds;
+        g_clut_loaded = 0;
+    }
+    g_ds.xf = VT_THROUGH(g_ge.vtype) ? NULL : &g_xf.m;
+    g_ds.vaddr = first;
+    psp_render_current()->draw(type, v, n, &g_ds);
+}
+
 static void draw_prim(uint32_t type, uint32_t count) {
     if (vram_log()) vram_note_draw();
     if (trace_frame())
@@ -797,20 +933,328 @@ static void draw_prim(uint32_t type, uint32_t count) {
                     (double)v[k].z, v[k].rgba, v[k].u, v[k].v, psp_tex_fetch(&g_ds, (int)v[k].u, (int)v[k].v));
         }
     }
-    if (!n) return;
-    /* A new id when the state differs from the last primitive's. CLOAD
-     * changes the CLUT's bytes behind the same pointer, so it forces one. */
-    g_ds.xf = NULL;
-    g_ds.vaddr = 0;
-    g_ds.id = g_ds_last.id;
-    if (g_clut_loaded || memcmp(&g_ds, &g_ds_last, sizeof g_ds)) {
-        g_ds.id++;
-        g_ds_last = g_ds;
-        g_clut_loaded = 0;
+    if (n) submit((int)type, v, (int)n, first);
+}
+
+/* ---- Bezier and spline patches ------------------------------------------ */
+
+/* One coordinate's weights at a tessellation step: the cubic basis and its
+ * derivative (PPSSPP's SplineCommon). */
+typedef struct { float b[4], d[4]; } patch_weight;
+
+static void bezier_weight(float t, patch_weight *w) {
+    w->b[0] = (1 - t) * (1 - t) * (1 - t);
+    w->b[1] = 3 * t * (1 - t) * (1 - t);
+    w->b[2] = 3 * t * t * (1 - t);
+    w->b[3] = t * t * t;
+    w->d[0] = -3 * (1 - t) * (1 - t);
+    w->d[1] = 9 * t * t - 12 * t + 3;
+    w->d[2] = 3 * (2 - 3 * t) * t;
+    w->d[3] = 3 * t * t;
+}
+
+/* Cubic B-spline weights over n patches, an open first edge with type bit 0
+ * and an open last edge with bit 1: knots at -2, -1, 0, ... with the
+ * reciprocals of their spans precomputed per patch (PPSSPP's Spline3DWeight). */
+static void spline_weights(int n, int type, int tess, patch_weight *w) {
+    float knots[260];
+    float div[256][6];                  /* 3_0, 4_1, 5_2, 3_1, 4_2, 3_2 */
+    for (int i = 0; i < n + 2; i++) knots[i] = (float)i - 2;
+    for (int i = 0; i < n; i++) {
+        div[i][0] = div[i][1] = div[i][2] = 1.0f / 3.0f;
+        div[i][3] = div[i][4] = 0.5f;
+        div[i][5] = 1.0f;
     }
-    g_ds.xf = VT_THROUGH(g_ge.vtype) ? NULL : &g_xf.m;
-    g_ds.vaddr = first;
-    psp_render_current()->draw((int)type, v, (int)n, &g_ds);
+    if (type & 1) {
+        knots[0] = knots[1] = 0;
+        div[0][0] = 1.0f; div[0][1] = 0.5f; div[0][3] = 1.0f;
+        if (n > 1) div[1][0] = 0.5f;
+    }
+    if (type & 2) {
+        div[n - 1][1] = 0.5f; div[n - 1][2] = 1.0f; div[n - 1][4] = 1.0f;
+        if (n > 1) div[n - 2][2] = 0.5f;
+    }
+    for (int i = 0; i < n; i++)
+        for (int j = i ? 1 : 0; j <= tess; j++) {
+            const float t = (float)(i * tess + j) / (float)tess;
+            const float *k = knots + i, *dv = div[i];
+            const float t0 = t - k[0], t1 = t - k[1], t2 = t - k[2];
+            const float f30 = t0 * dv[0], f41 = t1 * dv[1], f52 = t2 * dv[2];
+            const float f31 = t1 * dv[3], f42 = t2 * dv[4], f32 = t2 * dv[5];
+            const float a = (1 - f30) * (1 - f31), b = f31 * f41, c = (1 - f41) * (1 - f42), d = f42 * f52;
+            patch_weight *o = &w[i * tess + j];
+            o->b[0] = a * (1 - f32);
+            o->b[1] = 1 - a - b + (a + b + c - 1) * f32;
+            o->b[2] = b + (1 - b - c - d) * f32;
+            o->b[3] = d * f32;
+            const float i1 = (1 - f31) * (1 - f32), i2 = f31 * (1 - f32) + (1 - f42) * f32, i3 = f42 * f32;
+            const float f130 = i1 * dv[0], f241 = i2 * dv[1], f352 = i3 * dv[2];
+            o->d[0] = -3 * f130;
+            o->d[1] = 3 * (f130 - f241);
+            o->d[2] = 3 * (f241 - f352);
+            o->d[3] = 3 * f352;
+        }
+}
+
+/* BEZIER and SPLINE: nu x nv control points at VADDR, tessellated by PSUB
+ * into a grid and drawn as PPRIM's triangles, lines or points (PPSSPP's
+ * SubmitCurve and SoftwareTessellation). Each step's position, colour and
+ * texture coordinates are the weighted control points'; without texture
+ * coordinates they run 0 to 1 across each patch (then UV scale and offset).
+ * With normals or lighting the normal is the cross of the two derivatives,
+ * reversed by PFACE. shortcut: through-mode patches are counted, not drawn. */
+static void draw_patch(int spline, uint32_t arg) {
+    enum { MAXV = 65536 };
+    static float cp_pos[MAXV][3], cp_uv[MAXV][2], cp_col[MAXV][4];
+    static psp_vertex grid[MAXV], out[6 * 2048];
+    static patch_weight wu[MAXV], wv[MAXV];
+    const int nu = (int)(arg & 0xFF), nv = (int)((arg >> 8) & 0xFF), count = nu * nv;
+    static const int ISZ[4] = { 0, 1, 2, 4 };
+    const int isz = ISZ[VT_INDEX(g_ge.vtype)];
+    int wgt_off = -1, tex_off = -1, col_off = -1, nrm_off = -1, pos_off = 0;
+    const int onesize = vertex_layout(g_ge.vtype, &wgt_off, &tex_off, &col_off, &nrm_off, &pos_off);
+    const uint32_t stride = (uint32_t)onesize * VT_MORPHS(g_ge.vtype);
+    g_ge.patches++;
+    if (!g_ge.vaddr || !onesize || (isz && !g_ge.iaddr)) { g_unsupported += (uint64_t)count; return; }
+    const uint32_t first = isz ? g_ge.iaddr : g_ge.vaddr;
+    if (nu < 4 || nv < 4) {             /* nothing drawn, and only the index pointer moves */
+        if (isz) g_ge.iaddr += (uint32_t)count * (uint32_t)isz;
+        return;
+    }
+    if (VT_THROUGH(g_ge.vtype)) {
+        g_unsupported += (uint64_t)count;
+    } else {
+        /* The control points in model space, unlit and without generated coordinates. */
+        const int lit = g_lt.enable, uvgen = g_xf.uvgen;
+        const uint64_t behind = g_xf.behind;
+        g_lt.enable = 0;
+        g_xf.uvgen = 0;
+        for (int i = 0; i < count; i++) {
+            uint32_t idx = (uint32_t)i;
+            if (isz == 1)      idx = psp_read8(g_ge.iaddr + (uint32_t)i);
+            else if (isz == 2) idx = psp_read16(g_ge.iaddr + (uint32_t)i * 2);
+            else if (isz == 4) idx = psp_read32(g_ge.iaddr + (uint32_t)i * 4) & 0xFFFF;
+            psp_vertex c;
+            read_vertex(g_ge.vaddr + idx * stride, g_ge.vtype, onesize, wgt_off, tex_off, col_off, nrm_off, pos_off, &c);
+            memcpy(cp_pos[i], c.pos, sizeof cp_pos[i]);
+            cp_uv[i][0] = c.u;
+            cp_uv[i][1] = c.v;
+            for (int k = 0; k < 4; k++) cp_col[i][k] = (float)((c.rgba >> (8 * k)) & 0xFF) / 255.0f;
+        }
+        g_lt.enable = lit;
+        g_xf.uvgen = uvgen;
+        g_xf.behind = behind;
+
+        int tu = (int)(g_patch_div & 0x7F), tv = (int)((g_patch_div >> 8) & 0x7F);
+        if (tu < 1) tu = 1;
+        if (tv < 1) tv = 1;
+        const int npu = spline ? nu - 3 : (nu - 1) / 3, npv = spline ? nv - 3 : (nv - 1) / 3;
+        if (spline) while ((npu * tu + 1) * (npv * tv + 1) > MAXV) { tu--; tv--; }
+        else        while ((tu + 1) * (tv + 1) * npu * npv > MAXV) { tu--; tv--; }
+        if (spline) {
+            spline_weights(npu, (int)((arg >> 16) & 3), tu, wu);
+            spline_weights(npv, (int)((arg >> 18) & 3), tv, wv);
+        } else {
+            for (int i = 0; i <= tu; i++) bezier_weight((float)i / (float)tu, &wu[i]);
+            for (int i = 0; i <= tv; i++) bezier_weight((float)i / (float)tv, &wv[i]);
+        }
+        const int need_nrm = nrm_off >= 0 || g_lt.enable;
+        /* Grid vertices: a Bezier patch has its own (tu + 1) x (tv + 1); a
+         * spline's patches share one (npu * tu + 1) x (npv * tv + 1). */
+        const int gu = spline ? npu * tu + 1 : tu + 1, gvn = spline ? npv * tv + 1 : tv + 1;
+        const int per_patch = spline ? 0 : gu * gvn;
+        const int patches = spline ? 1 : npu * npv;
+        for (int pi = 0; pi < patches; pi++)
+            for (int iv = 0; iv < gvn; iv++)
+                for (int iu = 0; iu < gu; iu++) {
+                    const int pu = spline ? (iu ? (iu - 1) / tu : 0) : pi % npu;
+                    const int pv = spline ? (iv ? (iv - 1) / tv : 0) : pi / npu;
+                    const patch_weight *a = &wu[iu], *b = &wv[iv];
+                    const int base = spline ? pv * nu + pu : pv * 3 * nu + pu * 3;
+                    float pos[3] = { 0, 0, 0 }, du[3] = { 0, 0, 0 }, dv[3] = { 0, 0, 0 };
+                    float uv[2] = { 0, 0 }, col[4] = { 0, 0, 0, 0 };
+                    for (int r = 0; r < 4; r++)
+                        for (int c = 0; c < 4; c++) {
+                            const int i = base + r * nu + c;
+                            const float wb = b->b[r] * a->b[c];
+                            for (int k = 0; k < 3; k++) {
+                                pos[k] += wb * cp_pos[i][k];
+                                du[k] += b->b[r] * a->d[c] * cp_pos[i][k];
+                                dv[k] += b->d[r] * a->b[c] * cp_pos[i][k];
+                            }
+                            for (int k = 0; k < 2; k++) uv[k] += wb * cp_uv[i][k];
+                            for (int k = 0; k < 4; k++) col[k] += wb * cp_col[i][k];
+                        }
+                    psp_vertex *o = &grid[pi * per_patch + iv * gu + iu];
+                    memset(o, 0, sizeof *o);
+                    o->fog = 1;
+                    o->q = 1;
+                    if (col_off >= 0) {
+                        o->rgba = 0;
+                        for (int k = 0; k < 4; k++) {
+                            const long c = lrintf(col[k] * 255.0f);
+                            o->rgba |= (uint32_t)(c < 0 ? 0 : c > 255 ? 255 : c) << (8 * k);
+                        }
+                    } else {
+                        o->rgba = g_material;
+                    }
+                    float raw_u, raw_v;
+                    if (tex_off >= 0) {
+                        o->u = uv[0];
+                        o->v = uv[1];
+                        raw_u = uv[0] / (float)g_ds.tex_w;
+                        raw_v = uv[1] / (float)g_ds.tex_h;
+                    } else {
+                        const int lu = spline ? iu - pu * tu : iu, lv = spline ? iv - pv * tv : iv;
+                        raw_u = (float)pu + (float)lu / (float)tu;
+                        raw_v = (float)pv + (float)lv / (float)tv;
+                        o->u = (raw_u * g_xf.uscale + g_xf.uoff) * (float)g_ds.tex_w;
+                        o->v = (raw_v * g_xf.vscale + g_xf.voff) * (float)g_ds.tex_h;
+                    }
+                    float nrm[3] = { 0, 0, 1 };
+                    if (need_nrm) {
+                        nrm[0] = du[1] * dv[2] - du[2] * dv[1];
+                        nrm[1] = du[2] * dv[0] - du[0] * dv[2];
+                        nrm[2] = du[0] * dv[1] - du[1] * dv[0];
+                        norm3(nrm);
+                        if (g_patch_face) for (int k = 0; k < 3; k++) nrm[k] = -nrm[k];
+                    }
+                    transform_vertex(pos, nrm, 1, raw_u, raw_v, o);
+                }
+        /* Each grid square as two triangles (0, 2, 1) (1, 2, 3), or three
+         * lines 0-2, 1-3, 1-2; points take the triangles' indices. */
+        const int prim = g_patch_prim == 1 ? PSP_PRIM_LINES : g_patch_prim == 0 ? PSP_PRIM_TRIANGLES : PSP_PRIM_POINTS;
+        int n = 0;
+        const int qu = spline ? npu * tu : tu, qv = spline ? npv * tv : tv;
+        for (int pi = 0; pi < patches; pi++) {
+            /* PPSSPP walks Bezier patches u first, then v. */
+            const int pp = spline ? 0 : (pi % npv) * npu + pi / npv;
+            for (int v = 0; v < qv; v++)
+                for (int u = 0; u < qu; u++) {
+                    const int i0 = pp * per_patch + v * gu + u, i2 = i0 + gu;
+                    const int ix[6] = { i0, i2, i0 + 1, i0 + 1, i2, i2 + 1 };
+                    const int lx[6] = { i0, i2, i0 + 1, i2 + 1, i0 + 1, i2 };
+                    for (int k = 0; k < 6; k++) out[n++] = grid[prim == PSP_PRIM_LINES ? lx[k] : ix[k]];
+                    if (n == (int)(sizeof out / sizeof out[0])) { submit(prim, out, n, first); n = 0; }
+                }
+        }
+        if (n) submit(prim, out, n, first);
+    }
+    if (isz) g_ge.iaddr += (uint32_t)count * (uint32_t)isz;
+    else     g_ge.vaddr += (uint32_t)count * stride;
+}
+
+/* SIGNAL then END (PPSSPP's Execute_End): the signal's behaviour, its token
+ * the SIGNAL's low 16 bits and an address its token over END's low 16 bits.
+ * SUSPEND and CONTINUE raise the signal callback; PAUSE raises it at FINISH
+ * instead of the finish callback; JUMP, CALL and RET move the list, the R forms
+ * from the SIGNAL's own address, the O forms through BASE and the offset.
+ * shortcut: lists are never paused or suspended (they run to the end when
+ * enqueued), and a SYNC before FINISH finishes normally; model both if a game
+ * waits on them. */
+static void signal_end(ge_queue *q, uint32_t sig, uint32_t end) {
+    const uint32_t beh = (sig >> 16) & 0xFF, token = sig & 0xFFFF;
+    uint32_t to = ((token << 16) | (end & 0xFFFF)) & ~3u;
+    g_ge.signals++;
+    q->signal = beh;
+    q->token = token;
+    switch (beh) {
+    case 0x01: case 0x02:                               /* HANDLER_SUSPEND, HANDLER_CONTINUE */
+        raise_cb(q, 0, token, q->list);
+        break;
+    case 0x10: case 0x13: case 0x15:                    /* JUMP, RJUMP, OJUMP */
+    case 0x11: case 0x14: case 0x16:                    /* CALL, RCALL, OCALL */
+        if (beh == 0x13 || beh == 0x14) to += q->list - 8;
+        else if (beh == 0x15 || beh == 0x16) to = ge_addr(q, to);
+        if (beh == 0x11 || beh == 0x14 || beh == 0x16) {
+            if (q->sp == GE_STACK) break;
+            q->stack[q->sp].ret = q->list;
+            q->stack[q->sp].base = q->base;
+            q->stack[q->sp++].offset = q->offset;
+        }
+        q->list = to;
+        break;
+    case 0x12:                                          /* RET */
+        if (!q->sp) break;
+        q->sp--;
+        q->list = q->stack[q->sp].ret;
+        q->offset = q->stack[q->sp].offset;
+        q->base = q->stack[q->sp].base;
+        break;
+    default:                                            /* PAUSE (at FINISH), SYNC and the texture-pointer ones */
+        break;
+    }
+}
+
+/* Runs the callbacks SIGNAL and FINISH raised, as interrupts: the guest's
+ * registers saved around each, as psp_intr_tick does for its handlers. */
+void psp_ge_callbacks(void) {
+    for (int i = 0; i < g_npend; i++) {
+        if (!psp_lookup(g_pend[i].func)) { g_ge.callbacks_unresolved++; continue; }
+        psp_cpu_state saved = psp_cpu;
+        psp_cpu.r[PSP_REG_A0] = g_pend[i].a0;
+        psp_cpu.r[PSP_REG_A1] = g_pend[i].a1;
+        psp_cpu.r[PSP_REG_A2] = g_pend[i].a2;
+        psp_cpu.r[PSP_REG_RA] = 0;
+        psp_call_from_host(g_pend[i].func);
+        psp_cpu = saved;
+        g_ge.callbacks++;
+    }
+    g_npend = 0;
+}
+
+/* BBOX: whether any of `count` vertices at VADDR can reach the drawing area
+ * (PPSSPP's Execute_BoundingBox and TestBoundingBox). Over 0x200 vertices the
+ * second-to-last 0x100 are tested, over 0x100 the first count - 0x100. A
+ * side that every vertex is outside of fails it, unless the drawing area
+ * reaches past the GE's 4096 space on that side; near and far count only with
+ * CLIPENABLE. The read pointer moves past the vertices, as a PRIM's does;
+ * through mode passes untested. */
+static int bbox_test(uint32_t count) {
+    int res = 1;
+    int wgt_off = -1, tex_off = -1, col_off = -1, nrm_off = -1, pos_off = 0;
+    const int onesize = vertex_layout(g_ge.vtype, &wgt_off, &tex_off, &col_off, &nrm_off, &pos_off);
+    const uint32_t stride = (uint32_t)onesize * VT_MORPHS(g_ge.vtype);
+    static const int ISZ[4] = { 0, 1, 2, 4 };
+    const int isz = ISZ[VT_INDEX(g_ge.vtype)];
+    if (!g_ge.vaddr || !onesize || (isz && !g_ge.iaddr)) return 1;
+
+    uint32_t skip = 0, n = count;
+    if (count > 0x200)      { skip = count - 0x200; n = 0x100; }
+    else if (count > 0x100) n = count - 0x100;
+    const float left   = g_xf.m.offx + (float)(g_rg_x1 > g_ds.sc_x0 ? g_rg_x1 : g_ds.sc_x0) - 1;
+    const float top    = g_xf.m.offy + (float)(g_rg_y1 > g_ds.sc_y0 ? g_rg_y1 : g_ds.sc_y0) - 1;
+    const float right  = g_xf.m.offx + (float)g_ds.sc_x1 + 1;
+    const float bottom = g_xf.m.offy + (float)g_ds.sc_y1 + 1;
+    const int open[6] = { left < 1, right >= 4096, top < 1, bottom >= 4096, 0, 0 };
+    if (!VT_THROUGH(g_ge.vtype)) {
+        uint32_t in[6] = { 0 };
+        const uint64_t behind = g_xf.behind;
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t idx = i;
+            if (isz == 1)      idx = psp_read8(g_ge.iaddr + i);
+            else if (isz == 2) idx = psp_read16(g_ge.iaddr + i * 2);
+            else if (isz == 4) idx = psp_read32(g_ge.iaddr + i * 4) & 0xFFFF;  /* the top half is ignored */
+            psp_vertex v;
+            if (!read_vertex(g_ge.vaddr + (skip + idx) * stride, g_ge.vtype, onesize,
+                             wgt_off, tex_off, col_off, nrm_off, pos_off, &v)) { n = 0; break; }
+            const float w = v.clip[3];
+            const float x = v.clip[0] * g_xf.m.xscale + g_xf.m.xpos * w;
+            const float y = v.clip[1] * g_xf.m.yscale + g_xf.m.ypos * w;
+            in[0] += x >= left * w;
+            in[1] += x <= right * w;
+            in[2] += y >= top * w;
+            in[3] += y <= bottom * w;
+            in[4] += v.clip[2] >= -w;
+            in[5] += v.clip[2] <= w;
+        }
+        g_xf.behind = behind;           /* tested, not drawn */
+        for (int k = 0; n && k < (g_depth_clip ? 6 : 4); k++)
+            if (!in[k] && !open[k]) res = 0;
+    }
+    if (isz) g_ge.iaddr += count * (uint32_t)isz;
+    else     g_ge.vaddr += count * stride;
+    return res;
 }
 
 /* The framebuffer is always in eDRAM. Games send FBP relative to it, so a high
@@ -897,10 +1341,11 @@ static void walk_list(ge_queue *q) {
         }
         case GE_BEZIER:
         case GE_SPLINE:
-            /* Patches expand to triangles on hardware; counted as their own
-             * thing rather than folded into the triangle count. */
-            g_ge.prims[3]++;
+            draw_patch(cmd == GE_SPLINE, arg);
             break;
+        case GE_PSUB:  g_patch_div = arg; break;
+        case GE_PPRIM: g_patch_prim = (int)(arg & 3); break;
+        case GE_PFACE: g_patch_face = (int)(arg & 1); break;
 
         case GE_JUMP:
             q->list = ge_addr(q, arg & 0xFFFFFC);
@@ -908,6 +1353,7 @@ static void walk_list(ge_queue *q) {
         case GE_CALL:
             if (q->sp < GE_STACK) {
                 q->stack[q->sp].ret = q->list;
+                q->stack[q->sp].base = q->base;
                 q->stack[q->sp++].offset = q->offset;
             }
             q->list = ge_addr(q, arg & 0xFFFFFC);
@@ -919,16 +1365,30 @@ static void walk_list(ge_queue *q) {
                 q->offset = q->stack[q->sp].offset;
             }
             break;
+        case GE_BBOX:
+            q->bbox = (arg & 0xFFFF) ? bbox_test(arg & 0xFFFF) : 0;
+            g_ge.bboxes++;
+            break;
         case GE_BJUMP:
-            /* Conditional on the bounding-box test, which needs geometry we do
-             * not process. Not taking it means we walk the enclosed commands
-             * rather than skipping them -- the conservative direction, since
-             * skipping would under-report what the game drew. */
+            if (!q->bbox) { q->list = ge_addr(q, arg & 0xFFFFFC); g_ge.bjumps++; }
             break;
 
         case GE_END:
+            /* An END after a SIGNAL carries out the signal and the list goes on. */
+            if ((psp_read32(q->list - 8) >> 24) == GE_SIGNAL) {
+                signal_end(q, psp_read32(q->list - 8), arg);
+                break;
+            }
+            /* fall through: an END without FINISH ends the list too */
         case GE_FINISH:
-            if (cmd == GE_FINISH) g_ge.finishes++;
+            if (cmd == GE_FINISH) {
+                g_ge.finishes++;
+                /* The END that follows, and the address after it, is where the
+                 * callback returns to. When the last signal was PAUSE, the signal
+                 * callback runs instead. */
+                if (q->signal == 0x03) raise_cb(q, 0, q->token, q->list + 4);
+                else                   raise_cb(q, 1, arg, q->list + 4);
+            }
             /* A finished list gives its slot back. Keeping it used meant the
              * ninth enqueue failed, and WTF then dropped 3,870 of 3,885
              * frames while running at full speed. */
@@ -937,9 +1397,7 @@ static void walk_list(ge_queue *q) {
             return;
 
         case GE_SIGNAL:
-            /* Raises a callback on hardware. Callbacks are not delivered yet
-             * (no scheduler), so this is recorded and ignored. */
-            break;
+            break;                      /* carried out by the END that follows */
 
         case GE_BASE:        q->base = (arg & 0xFF0000) << 8; break;
         case GE_ORIGIN_ADDR: q->offset = q->list - 4; break;   /* this command's own address */
@@ -962,6 +1420,16 @@ static void walk_list(ge_queue *q) {
             break;
 
         case GE_WMS:   g_xf.wi = (int)(arg & 0xF); break;
+        case GE_TMS:   g_xf.ti = (int)(arg & 0xF); break;
+        case GE_TMATRIX: if (g_xf.ti < 12) g_xf.tgen[g_xf.ti++] = f24(arg); break;
+        case GE_TMAP:
+            g_xf.uvgen = (int)(arg & 3);
+            g_xf.uvproj = (int)((arg >> 8) & 3);
+            break;
+        case GE_TEXSHADELS:
+            g_xf.ls0 = (int)(arg & 3);
+            g_xf.ls1 = (int)((arg >> 8) & 3);
+            break;
         case GE_WORLD: if (g_xf.wi < 12) g_xf.m.world[g_xf.wi++] = f24(arg); break;
         case GE_VMS:   g_xf.vi = (int)(arg & 0xF); break;
         case GE_VIEW:  if (g_xf.vi < 12) g_xf.m.view[g_xf.vi++] = f24(arg); break;
@@ -1005,25 +1473,44 @@ static void walk_list(ge_queue *q) {
             g_ds.zbw = (int)(g_zbw & 0xFFFF);
             break;
 
-        /* TBP0 carries the low 24 bits and TBW0 bits 24-31 in its top byte. */
-        case GE_TBP0:
-            g_tbp = arg;
-            g_ds.tex_addr = ((g_tbw & 0xFF0000u) << 8) | g_tbp;
+        /* TBP0 carries the low 24 bits and TBW0 bits 24-31 in its top byte;
+         * TBP1-7, TBW1-7 and TSIZE1-7 are the mip levels'. */
+        case GE_TBP0: case GE_TBP0 + 1: case GE_TBP0 + 2: case GE_TBP0 + 3:
+        case GE_TBP0 + 4: case GE_TBP0 + 5: case GE_TBP0 + 6: case GE_TBP0 + 7:
+        case GE_TBW0: case GE_TBW0 + 1: case GE_TBW0 + 2: case GE_TBW0 + 3:
+        case GE_TBW0 + 4: case GE_TBW0 + 5: case GE_TBW0 + 6: case GE_TBW0 + 7: {
+            const int l = (int)(cmd & 7);
+            if (cmd < GE_TBW0) g_tbp_l[l] = arg;
+            else { g_tbw_l[l] = arg; g_ds.tex_mip_bw[l] = (int)(arg & 0xFFFF); }
+            g_ds.tex_mip_addr[l] = ((g_tbw_l[l] & 0xFF0000u) << 8) | g_tbp_l[l];
+            g_ds.tex_addr = g_ds.tex_mip_addr[0];
+            g_ds.tex_bw = g_ds.tex_mip_bw[0];
             break;
-        case GE_TBW0:
-            g_tbw = arg;
-            g_ds.tex_bw = (int)(arg & 0xFFFF);
-            g_ds.tex_addr = ((g_tbw & 0xFF0000u) << 8) | g_tbp;
+        }
+        case GE_TSIZE0: case GE_TSIZE0 + 1: case GE_TSIZE0 + 2: case GE_TSIZE0 + 3:
+        case GE_TSIZE0 + 4: case GE_TSIZE0 + 5: case GE_TSIZE0 + 6: case GE_TSIZE0 + 7:
+            g_ds.tex_mip_w[cmd & 7] = 1 << (arg & 0xF);
+            g_ds.tex_mip_h[cmd & 7] = 1 << ((arg >> 8) & 0xF);
+            g_ds.tex_w = g_ds.tex_mip_w[0];
+            g_ds.tex_h = g_ds.tex_mip_h[0];
             break;
-        case GE_TSIZE0:
-            g_ds.tex_w = 1 << (arg & 0xF);
-            g_ds.tex_h = 1 << ((arg >> 8) & 0xF);
+        case GE_TMODE:
+            g_tmode = arg;
+            g_ds.tex_swizzle = arg & 1;
+            g_ds.tex_levels = g_tflt & 4 ? (int)((arg >> 16) & 7) : 0;
             break;
-        case GE_TMODE: g_ds.tex_swizzle = arg & 1; break;
+        case GE_TLEVEL:
+            g_ds.tex_level_mode = (int)(arg & 3);
+            g_ds.tex_level_bias = (int)(int8_t)((arg >> 16) & 0xFF);
+            break;
+        case GE_TSLOPE: g_ds.tex_lod_slope = f24(arg); break;
         case GE_TPSM:  g_ds.tex_fmt = (int)(arg & 0xF); break;
         case GE_TFLT:
             g_ds.tex_min_linear = arg & 1;          /* 1, 5 and 7 are linear within a level */
+            g_ds.tex_mip_linear = (arg >> 1) & 1;   /* 6 and 7 blend two levels */
             g_ds.tex_mag_linear = (arg >> 8) & 1;
+            g_tflt = arg;                           /* bit 2: the mip levels are used at all (PPSSPP's isMipmapEnabled) */
+            g_ds.tex_levels = arg & 4 ? (int)((g_tmode >> 16) & 7) : 0;
             break;
         case GE_TWRAP:
             g_ds.tex_clamp_u = arg & 1;
@@ -1067,6 +1554,11 @@ static void walk_list(ge_queue *q) {
             g_ds.sc_x0 = (int)(arg & 0x3FF);
             g_ds.sc_y0 = (int)((arg >> 10) & 0x3FF);
             break;
+        case GE_REGION1:
+            g_rg_x1 = (int)(arg & 0x3FF);
+            g_rg_y1 = (int)((arg >> 10) & 0x3FF);
+            break;
+        case GE_CLIPENABLE: g_depth_clip = arg & 1; break;
         case GE_SCISSOR2:
         case GE_REGION2:
             if (cmd == GE_SCISSOR2) { g_sc_x1 = (int)(arg & 0x3FF); g_sc_y1 = (int)((arg >> 10) & 0x3FF); }
@@ -1174,6 +1666,7 @@ static void enqueue(int head) {
     q->id    = g_next_id++;
     q->list  = psp_arg(0) & ~3u;
     q->stall = psp_arg(1) & ~3u;
+    q->cbid  = (int)psp_arg(2);
     q->used  = 1;
     (void)head;
 
@@ -1213,8 +1706,27 @@ static void hle_DrawSync(void) { if (trace_frame()) fprintf(stderr, "GE drawsync
 static void hle_Break(void)    { psp_ret(SCE_KERNEL_ERROR_OK); }
 static void hle_Continue(void) { psp_ret(SCE_KERNEL_ERROR_OK); }
 
-static void hle_SetCallback(void)   { psp_ret(0); }
-static void hle_UnsetCallback(void) { psp_ret(SCE_KERNEL_ERROR_OK); }
+/* PspGeCallbackData: signal_func, signal_arg, finish_func, finish_arg. */
+static void hle_SetCallback(void) {
+    const uint32_t a = psp_arg(0);
+    for (int i = 0; i < 16; i++) {
+        if (g_cb[i].used) continue;
+        g_cb[i].sig_func = psp_read32(a);
+        g_cb[i].sig_arg  = psp_read32(a + 4);
+        g_cb[i].fin_func = psp_read32(a + 8);
+        g_cb[i].fin_arg  = psp_read32(a + 12);
+        g_cb[i].used = 1;
+        psp_ret((uint32_t)i);
+        return;
+    }
+    psp_ret(SCE_KERNEL_ERROR_OUT_OF_MEMORY);
+}
+static void hle_UnsetCallback(void) {
+    const uint32_t id = psp_arg(0);
+    if (id >= 16) { psp_ret(SCE_KERNEL_ERROR_INVALID_ID); return; }
+    g_cb[id].used = 0;
+    psp_ret(SCE_KERNEL_ERROR_OK);
+}
 
 /* eDRAM is the GPU-visible VRAM window: 2 MB at 0x04000000. */
 static void hle_EdramGetAddr(void) { psp_ret(PSP_VRAM_BASE); }

@@ -165,6 +165,7 @@ void psp_intr_tick(void) {
 
         g_deliveries++;
     }
+    psp_ge_callbacks();                 /* the GE's interrupt, as one more handler */
 
     g_delivering = 0;
 }

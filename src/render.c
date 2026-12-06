@@ -106,6 +106,15 @@ int psp_project(const psp_xform *xf, const float c[4], psp_vertex *out) {
     return 1;
 }
 
+float psp_fog(const psp_xform *xf, float vz) {
+    const float end = xf->fog_end;
+    float slope = xf->fog_slope;
+    if (!isfinite(end))
+        return (signbit(end) != signbit(slope)) || slope == 0.0f ? 0.0f : 1.0f;
+    if (!isfinite(slope)) slope = signbit(slope) ? -262144.0f : 262144.0f;
+    return (vz + end) * slope;
+}
+
 /* ---- textures ------------------------------------------------------------ */
 
 static const int TEX_BPP[11] = { 16, 16, 16, 32, 4, 8, 16, 32, 4, 8, 8 };
@@ -212,12 +221,44 @@ uint32_t psp_tex_fetch(const psp_draw_state *st, int x, int y) {
     }
 }
 
-/* TFLT's minify or magnify filter from texels per pixel along x (u) and y (v),
- * as PPSSPP's CalculateSamplingParams: minify once log2 of the larger, in 1/16
- * steps, is above 0. shortcut: per primitive, no TEXLEVEL mode or bias;
- * upgrade if a game draws perspective floors or sets 0xC8. */
-static int tex_linear(const psp_draw_state *st, float dudx, float dvdy) {
-    return fabsf(dudx) >= 1.0625f || fabsf(dvdy) >= 1.0625f ? st->tex_min_linear : st->tex_mag_linear;
+/* log2 in 1/16 steps from a float's bits: the exponent and the top four
+ * mantissa bits (PPSSPP's TexLog2). */
+static int tex_log2(float f) {
+    uint32_t u;
+    memcpy(&u, &f, sizeof u);
+    return (int)((u >> 19) & 0xFFF) - 127 * 16;
+}
+
+int psp_tex_select(const psp_draw_state *st, float dudx, float dvdy, float w, int *level, int *frac) {
+    int detail = 0;
+    if (st->tex_level_mode == 0) {
+        const float du = fabsf(dudx), dv = fabsf(dvdy);
+        detail = tex_log2(du > dv ? du : dv);
+    } else if (st->tex_level_mode == 2) {
+        detail = tex_log2(2.0f * w * st->tex_lod_slope);
+    }
+    detail += st->tex_level_bias;
+    int l = 0, f = 0;
+    if (detail > 0 && st->tex_levels > 0) {
+        int level16 = detail < st->tex_levels * 16 ? detail : st->tex_levels * 16;
+        if (!st->tex_mip_linear) level16 += 8;          /* rounds up at x.5 */
+        l = level16 >> 4;
+        f = st->tex_mip_linear ? level16 & 15 : 0;
+        if (l > st->tex_levels) l = st->tex_levels;
+    }
+    if (level) *level = l;
+    if (frac) *frac = f;
+    return detail > 0 ? st->tex_min_linear : st->tex_mag_linear;
+}
+
+/* What fragment() samples with: the filter, the level and the 1/16 toward the
+ * next, in one int. shortcut: auto mode takes the texels per pixel per
+ * primitive, where PPSSPP takes them per 2x2 pixels (the same on flat
+ * mappings); slope mode is per pixel on triangles only. */
+static int tex_sel(const psp_draw_state *st, float dudx, float dvdy, float w) {
+    int level, frac;
+    const int linear = psp_tex_select(st, dudx, dvdy, w, &level, &frac);
+    return linear | level << 1 | frac << 4;
 }
 
 /* Bilinear: the four texels around (u, v) - 0.5, weighted in 1/16 steps as
@@ -238,6 +279,42 @@ static uint32_t tex_bilinear(const psp_draw_state *st, float u, float v) {
         const uint32_t bot = ((t01 >> s) & 0xFF) * (uint32_t)(16 - wx) + ((t11 >> s) & 0xFF) * (uint32_t)wx;
         out |= ((top * (uint32_t)(16 - wy) + bot * (uint32_t)wy) >> 8) << s;
     }
+    return out;
+}
+
+static uint32_t tex_nearest(const psp_draw_state *st, float u, float v) {
+    int tx = (int)u, ty = (int)v;
+    if (u < 0 && (float)tx != u) tx--;          /* floor, for negative wraps */
+    if (v < 0 && (float)ty != v) ty--;
+    return psp_tex_fetch(st, tx, ty);
+}
+
+/* Level l of the texture at level 0's (u, v): the level's own address, width
+ * and size, with (u, v) scaled to it. */
+static uint32_t tex_at_level(const psp_draw_state *st, float u, float v, int l, int linear) {
+    if (l) {
+        psp_draw_state lv = *st;
+        lv.tex_addr = st->tex_mip_addr[l];
+        lv.tex_bw = st->tex_mip_bw[l];
+        lv.tex_w = st->tex_mip_w[l];
+        lv.tex_h = st->tex_mip_h[l];
+        u = u * (float)lv.tex_w / (float)st->tex_w;
+        v = v * (float)lv.tex_h / (float)st->tex_h;
+        return linear ? tex_bilinear(&lv, u, v) : tex_nearest(&lv, u, v);
+    }
+    return linear ? tex_bilinear(st, u, v) : tex_nearest(st, u, v);
+}
+
+/* A texel as tex_sel chose: one level, or two blended by 1/16 steps
+ * (PPSSPP's SampleLinear and SampleNearest with a level fraction). */
+static uint32_t tex_sample(const psp_draw_state *st, float u, float v, int sel) {
+    const int linear = sel & 1, l = (sel >> 1) & 7, frac = sel >> 4;
+    const uint32_t c0 = tex_at_level(st, u, v, l, linear);
+    if (!frac) return c0;
+    const uint32_t c1 = tex_at_level(st, u, v, l + 1, linear);
+    uint32_t out = 0;
+    for (int s = 0; s < 32; s += 8)
+        out |= ((((c0 >> s) & 0xFF) * (uint32_t)(16 - frac) + ((c1 >> s) & 0xFF) * (uint32_t)frac) >> 4) << s;
     return out;
 }
 
@@ -429,7 +506,7 @@ static void fb_write(uint32_t at, uint32_t c, uint32_t mask) {
 /* One fragment through the pipeline. `c` is the interpolated vertex colour,
  * `zf` its depth, `fog` its fog factor. */
 static void fragment(const psp_draw_state *st, int x, int y, uint32_t c, float u, float v, float zf,
-                     float fog, int linear) {
+                     float fog, int sel) {
     if (!g_fb_addr || !g_fb_stride) return;
     if (x < 0 || y < 0 || x >= 480 || y >= 272) return;
     if (x < st->sc_x0 || x > st->sc_x1 || y < st->sc_y0 || y > st->sc_y1) return;
@@ -457,18 +534,7 @@ static void fragment(const psp_draw_state *st, int x, int y, uint32_t c, float u
         g_pixels++;
         return;
     } else {
-        if (st->tex_enable) {
-            uint32_t t;
-            if (linear) {
-                t = tex_bilinear(st, u, v);
-            } else {
-                int tx = (int)u, ty = (int)v;
-                if (u < 0 && (float)tx != u) tx--;  /* floor, for negative wraps */
-                if (v < 0 && (float)ty != v) ty--;
-                t = psp_tex_fetch(st, tx, ty);
-            }
-            c = tex_combine(st, t, c);
-        }
+        if (st->tex_enable) c = tex_combine(st, tex_sample(st, u, v, sel), c);
         if (st->atest && !alpha_pass(st, c)) return;
         if (st->fog && st->xf) {
             /* The factor in 1/256ths, floored, as PPSSPP's ClampFogDepth; rounds up. */
@@ -580,8 +646,10 @@ static void sw_tri(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c
     const float bx = (float)(b->x - a->x) / SUB, by = (float)(b->y - a->y) / SUB;
     const float cx = (float)(c->x - a->x) / SUB, cy = (float)(c->y - a->y) / SUB;
     const float areaf = bx * cy - by * cx;
-    const int linear = tex_linear(st, ((b->u - a->u) * cy - (c->u - a->u) * by) / areaf,
-                                  ((c->v - a->v) * bx - (b->v - a->v) * cx) / areaf);
+    const float dudx = ((b->u - a->u) * cy - (c->u - a->u) * by) / areaf;
+    const float dvdy = ((c->v - a->v) * bx - (b->v - a->v) * cx) / areaf;
+    const int slope = st->tex_enable && st->tex_level_mode == 2;
+    int sel = tex_sel(st, dudx, dvdy, a->w > 0 ? a->w : 1.0f);
     /* Transformed vertices of different depths: u/w, v/w and 1/w interpolate
      * on screen, as on the GE, so textures don't bend across a wall. Colour
      * and depth stay screen-linear (the GE doesn't correct them). Through mode
@@ -611,11 +679,19 @@ static void sw_tri(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c
             const float fog = a->fog * la + b->fog * lb + c->fog * lc;
             if (persp) {
                 const float pa = la * qa, pb = lb * qb, pc = lc * qc, q = pa + pb + pc;
-                fragment(st, x, y, col, (a->u * pa + b->u * pb + c->u * pc) / q,
-                         (a->v * pa + b->v * pb + c->v * pc) / q, zf, fog, linear);
+                /* The pixel's w, screen-linear as PPSSPP's DrawTriangleSlice takes it. */
+                if (slope) sel = tex_sel(st, dudx, dvdy, a->w * la + b->w * lb + c->w * lc);
+                /* Projected: u and v over the interpolated q (PPSSPP's GetTextureCoordinatesProj). */
+                const float d = st->tex_proj ? a->q * pa + b->q * pb + c->q * pc : q;
+                fragment(st, x, y, col, (a->u * pa + b->u * pb + c->u * pc) / d,
+                         (a->v * pa + b->v * pb + c->v * pc) / d, zf, fog, sel);
+            } else if (st->tex_proj) {
+                const float d = a->q * la + b->q * lb + c->q * lc;
+                fragment(st, x, y, col, (a->u * la + b->u * lb + c->u * lc) / d,
+                         (a->v * la + b->v * lb + c->v * lc) / d, zf, fog, sel);
             } else {
                 fragment(st, x, y, col, a->u * la + b->u * lb + c->u * lc,
-                         a->v * la + b->v * lb + c->v * lc, zf, fog, linear);
+                         a->v * la + b->v * lb + c->v * lc, zf, fog, sel);
             }
         }
     }
@@ -659,9 +735,10 @@ static void sw_line(const psp_vertex *a, const psp_vertex *b, const psp_draw_sta
     const double x0 = a->x > b->x ? a->x - 1.0 : a->x, y0 = a->y > b->y ? a->y - 1.0 : a->y;
     double lo = 0, hi = (double)steps;   /* only the steps that can land on screen */
     if (!line_span(x0, dx, steps, 480 * SUB, &lo, &hi) || !line_span(y0, dy, steps, 272 * SUB, &lo, &hi)) return;
-    const int linear = tex_linear(st, (b->u - a->u) / (float)steps, (b->v - a->v) / (float)steps);
+    const int sel = tex_sel(st, (b->u - a->u) / (float)steps, (b->v - a->v) / (float)steps, b->w > 0 ? b->w : 1.0f);
     for (int64_t i = (int64_t)lo; (double)i < hi; i++) {
         const float t = (float)i / (float)steps;
+        const float dq = st->tex_proj ? lerp_uv(a->q, b->q, a, b, t) : 1.0f;
         uint32_t col = b->rgba;
         if (st->gouraud) {
             col = 0;
@@ -671,8 +748,8 @@ static void sw_line(const psp_vertex *a, const psp_vertex *b, const psp_draw_sta
         }
         fragment(st, (int)floor((x0 + (double)dx * (double)i / (double)steps) / SUB),
                  (int)floor((y0 + (double)dy * (double)i / (double)steps) / SUB),
-                 col, lerp_uv(a->u, b->u, a, b, t), lerp_uv(a->v, b->v, a, b, t),
-                 a->z + (b->z - a->z) * t, a->fog + (b->fog - a->fog) * t, linear);
+                 col, lerp_uv(a->u, b->u, a, b, t) / dq, lerp_uv(a->v, b->v, a, b, t) / dq,
+                 a->z + (b->z - a->z) * t, a->fog + (b->fog - a->fog) * t, sel);
     }
 }
 
@@ -684,6 +761,12 @@ static void sw_line(const psp_vertex *a, const psp_vertex *b, const psp_draw_sta
  * so swapped corners mirror the image. */
 static void sw_sprite(const psp_vertex *a, const psp_vertex *b, const psp_draw_state *st) {
     if (a->behind || b->behind) return;     /* not cut at the near plane: dropped whole, as PPSSPP's clipper does */
+    psp_vertex pa, pb;
+    if (st->tex_proj) {                     /* shortcut: projected per corner, then linear across */
+        pa = *a; pb = *b;
+        pa.u /= pa.q; pa.v /= pa.q; pb.u /= pb.q; pb.v /= pb.q;
+        a = &pa; b = &pb;
+    }
     const int X0 = a->x < b->x ? a->x : b->x, X1 = a->x > b->x ? a->x : b->x;
     const int Y0 = a->y < b->y ? a->y : b->y, Y1 = a->y > b->y ? a->y : b->y;
     if (X0 == X1 || Y0 == Y1) return;
@@ -697,11 +780,11 @@ static void sw_sprite(const psp_vertex *a, const psp_vertex *b, const psp_draw_s
     if (y1 > st->sc_y1) y1 = st->sc_y1;
     const float du = (b->u - a->u) * SUB / (float)(b->x - a->x);
     const float dv = (b->v - a->v) * SUB / (float)(b->y - a->y);
-    const int linear = tex_linear(st, du, dv);
+    const int sel = tex_sel(st, du, dv, b->w > 0 ? b->w : 1.0f);
     for (int y = y0; y <= y1; y++)
         for (int x = x0; x <= x1; x++)
             fragment(st, x, y, b->rgba, a->u + (float)(x * SUB + SUB / 2 - a->x) / SUB * du,
-                     a->v + (float)(y * SUB + SUB / 2 - a->y) / SUB * dv, b->z, b->fog, linear);
+                     a->v + (float)(y * SUB + SUB / 2 - a->y) / SUB * dv, b->z, b->fog, sel);
 }
 
 static uint32_t lerp_rgba(uint32_t a, uint32_t b, float t) {
@@ -735,6 +818,7 @@ static void sw_clipped(int prim, const psp_vertex *v, int n, const psp_draw_stat
                 for (int r = 0; r < 3; r++) out[m].pos[r] = a->pos[r] + (b->pos[r] - a->pos[r]) * t;
                 out[m].u = a->u + (b->u - a->u) * t;
                 out[m].v = a->v + (b->v - a->v) * t;
+                out[m].q = a->q + (b->q - a->q) * t;
                 out[m].fog = a->fog + (b->fog - a->fog) * t;
                 out[m].rgba = lerp_rgba(a->rgba, b->rgba, t);
                 out[m].behind = !psp_project(st->xf, out[m].clip, &out[m]);
@@ -774,8 +858,9 @@ static void sw_draw(int prim, const psp_vertex *v, int count, const psp_draw_sta
     case PSP_PRIM_POINTS:            /* one pixel, with the vertex's own colour */
         for (int i = 0; i < count; i++)
             if (!v[i].behind)
-                fragment(st, px_floor(v[i].x), px_floor(v[i].y), v[i].rgba, v[i].u, v[i].v, v[i].z,
-                         v[i].fog, tex_linear(st, 0, 0));
+                fragment(st, px_floor(v[i].x), px_floor(v[i].y), v[i].rgba,
+                         st->tex_proj ? v[i].u / v[i].q : v[i].u, st->tex_proj ? v[i].v / v[i].q : v[i].v, v[i].z,
+                         v[i].fog, tex_sel(st, 0, 0, v[i].w > 0 ? v[i].w : 1.0f));
         break;
     case PSP_PRIM_LINES:
         for (int i = 0; i + 1 < count; i += 2) sw_line(&v[i], &v[i + 1], st);

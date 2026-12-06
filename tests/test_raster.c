@@ -14,8 +14,10 @@
 #include "psprecomp/render.h"
 #include "psprecomp/mem.h"
 #include "psprecomp/cpu.h"
+#include "psprecomp/dispatch.h"
 
 #include <stdio.h>
+#include <math.h>
 #include <string.h>
 
 static int failures;
@@ -286,6 +288,227 @@ static void test_skinning(void) {
         else
             CHECK(pixel(150, 136) == 0xFFFFFFFFu && pixel(400, 136) == EMPTY,
                   "half and half leaves it at 120..360: 0x%08X 0x%08X", pixel(150, 136), pixel(400, 136));
+    }
+}
+
+/* Fog with an infinite or NaN FOG1 is one value for the whole draw, by the
+ * signs; an infinite FOG2 becomes +-262144, so a vertex at the fog end isn't NaN. */
+static void test_fog_inf(void) {
+    psp_xform xf;
+    memset(&xf, 0, sizeof xf);
+    const float inf = INFINITY;
+    const struct { float end, slope, vz, want; } c[] = {
+        {  inf,  1.0f, 5.0f, 1.0f }, {  inf, -1.0f, 5.0f, 0.0f }, { -inf, 1.0f, 5.0f, 0.0f },
+        { -inf, -1.0f, 5.0f, 1.0f }, {  inf,  0.0f, 5.0f, 0.0f }, { NAN,  1.0f, 5.0f, 1.0f },
+        { 0.0f,  inf,  1.0f, 262144.0f }, { 0.0f, inf, -1.0f, -262144.0f }, { 1.0f, inf, -1.0f, 0.0f },
+        { 2.0f,  0.5f, 1.0f, 1.5f },
+    };
+    for (size_t i = 0; i < sizeof c / sizeof c[0]; i++) {
+        xf.fog_end = c[i].end;
+        xf.fog_slope = c[i].slope;
+        const float f = psp_fog(&xf, c[i].vz);
+        CHECK(f == c[i].want, "fog case %d: %g, not %g", (int)i, (double)f, (double)c[i].want);
+    }
+}
+
+/* GE callbacks: a host function standing in for the game's, recording what
+ * each call was given. */
+static uint32_t g_cb_a[4][3];
+static int g_cb_n;
+static void ge_cb(void) {
+    if (g_cb_n < 4)
+        for (int k = 0; k < 3; k++) g_cb_a[g_cb_n][k] = psp_cpu.r[PSP_REG_A0 + k];
+    g_cb_n++;
+}
+
+/* SIGNAL then END: CONTINUE raises the signal callback with SIGNAL's token and
+ * the list goes on; CALL runs a sub-list until a RET signal; FINISH raises the
+ * finish callback with its own token. Callbacks run at the next interrupt
+ * delivery, with the address after the END as their third argument. */
+static void test_ge_signal(void) {
+    psp_ge_reset();
+    clear_fb();
+    g_cb_n = 0;
+    const uint32_t CB = 0x08803000u, DATA = VERTS + 0x800, SUB = LIST + 0x400;
+    psp_register(CB, ge_cb);
+    psp_write32(DATA, CB);       psp_write32(DATA + 4, 0x1111);
+    psp_write32(DATA + 8, CB);   psp_write32(DATA + 12, 0x2222);
+    const uint32_t id = call(0xA4FC06A4, DATA, 0, 0, 0);            /* sceGeSetCallback */
+    CHECK(id == 0, "the first callback id is 0: 0x%08X", id);
+
+    vertex(0, 100, 100, 0xFFFFFFFFu);
+    vertex(1, 120, 120, 0xFFFFFFFFu);
+    vertex(2, 200, 100, 0xFF00FF00u);
+    vertex(3, 220, 120, 0xFF00FF00u);
+    /* The sub-list draws the green sprite and returns. */
+    psp_write32(SUB,      (0x04u << 24) | (6u << 16) | 2);
+    psp_write32(SUB + 4,  (0x0Eu << 24) | (0x12u << 16));           /* SIGNAL RET */
+    psp_write32(SUB + 8,  0x0Cu << 24);                             /* END */
+    begin_list();
+    const uint32_t sig_next = LIST + g_pc + 8;
+    cmd(0x0E, (0x02u << 16) | 0x42);                                /* SIGNAL CONTINUE, token 0x42 */
+    cmd(0x0C, 0);
+    cmd(0x04, (6u << 16) | 2);                                      /* white sprite */
+    cmd(0x0E, (0x11u << 16) | (SUB >> 16));                         /* SIGNAL CALL to SUB */
+    cmd(0x0C, SUB & 0xFFFF);
+    cmd(0x0F, 7);                                                   /* FINISH, token 7 */
+    cmd(0x0C, 0);
+    const uint32_t end = LIST + g_pc;
+    call(0xAB49E76A, LIST, 0, id, 0);                               /* sceGeListEnQueue */
+
+    CHECK(pixel(110, 110) == 0xFFFFFFFFu, "the list goes on after SIGNAL CONTINUE: 0x%08X", pixel(110, 110));
+    CHECK(pixel(210, 110) == 0xFF00FF00u, "and SIGNAL CALL ran the sub-list: 0x%08X", pixel(210, 110));
+    CHECK(g_cb_n == 0, "callbacks wait for an interrupt delivery: %d", g_cb_n);
+    psp_intr_tick();
+    CHECK(g_cb_n == 2, "two callbacks: %d", g_cb_n);
+    CHECK(g_cb_a[0][0] == 0x42 && g_cb_a[0][1] == 0x1111 && g_cb_a[0][2] == sig_next,
+          "signal(0x42, 0x1111, after its END): %X %X %08X", g_cb_a[0][0], g_cb_a[0][1], g_cb_a[0][2]);
+    CHECK(g_cb_a[1][0] == 7 && g_cb_a[1][1] == 0x2222 && g_cb_a[1][2] == end,
+          "finish(7, 0x2222, after its END): %X %X %08X", g_cb_a[1][0], g_cb_a[1][1], g_cb_a[1][2]);
+    call(0x05DB22CE, id, 0, 0, 0);                                  /* sceGeUnsetCallback */
+}
+
+/* BBOX and BJUMP: two vertices to the right of the screen fail the box and
+ * BJUMP skips the sprite after it; two on the screen pass and it draws; a
+ * count of 0 fails without reading anything. With the offset at 0 the area's
+ * left and top reach past the GE's space, which excuses only those sides: the
+ * box right of the screen still fails. */
+static void test_bbox(void) {
+    for (int pass = 0; pass < 4; pass++) {
+        psp_ge_reset();
+        clear_fb();
+        g_pc = 0;
+        cmd(0x10, (VERTS >> 8) & 0xFF0000);
+        cmd(0x9C, FB & 0xFFFFFF);
+        cmd(0x9D, ((FB >> 8) & 0xFF0000) | 480);
+        cmd(0x12, 3u << 7);                         /* float xyz */
+        cmd(0x01, (VERTS + 0x100) & 0xFFFFFF);
+        const float centre = pass == 3 ? 0.0f : 2048.0f;
+        fcmd(0x42, 240.0f);  fcmd(0x43, -136.0f);
+        fcmd(0x45, centre + 240.0f); fcmd(0x46, centre + 136.0f);
+        cmd(0x4C, (uint32_t)(centre * 16.0f));
+        cmd(0x4D, (uint32_t)(centre * 16.0f));
+        const float x0 = pass == 1 ? -0.1f : 2.0f;  /* 2.0 is x 720, past the right edge */
+        for (int i = 0; i < 2; i++) {
+            const uint32_t a = VERTS + 0x100 + (uint32_t)i * 12;
+            psp_write32(a, fbits(x0 + 0.2f * (float)i));
+            psp_write32(a + 4, 0);
+            psp_write32(a + 8, 0);
+        }
+        cmd(0x07, pass == 2 ? 0 : 2);               /* BBOX */
+        const uint32_t bj = g_pc;
+        cmd(0x09, 0);                               /* BJUMP, aimed below */
+        cmd(0x12, VTYPE_2D);
+        cmd(0x01, VERTS & 0xFFFFFF);
+        vertex(0, 100, 100, 0xFFFFFFFFu);
+        vertex(1, 200, 200, 0xFFFFFFFFu);
+        cmd(0x04, (6u << 16) | 2);
+        psp_write32(LIST + bj, (0x09u << 24) | ((LIST + g_pc) & 0xFFFFFC));
+        end_list();
+        if (pass == 1)
+            CHECK(pixel(150, 150) == 0xFFFFFFFFu, "a box on the screen draws what follows: 0x%08X", pixel(150, 150));
+        else
+            CHECK(pixel(150, 150) == EMPTY, "BJUMP skips it (pass %d): 0x%08X", pass, pixel(150, 150));
+    }
+}
+
+/* TMAP: the 2x2 texture of test_transformed_quad on a centred square with
+ * normals (0, 0, 1). The texture matrix gives ((u + 1) / 2, (v + 1) / 2)
+ * through q = 2, so the whole square shows texel (1, 1); environment mapping takes u from light 0
+ * at 60 degrees to the normal ((0.5 + 1) / 2 of the width: texel 1) and v
+ * from light 1 facing away (0: texel row 0). */
+static void test_uv_gen(void) {
+    for (int y = 0; y < 2; y++)
+        for (int x = 0; x < 2; x++)
+            psp_write32(TEX + (uint32_t)(y * 2 + x) * 4, 0xFF000000u | (uint32_t)(0x40 * (y * 2 + x + 1)));
+    for (int mode = 1; mode <= 2; mode++) {
+        psp_ge_reset();
+        clear_fb();
+        g_pc = 0;
+        cmd(0x10, (VERTS >> 8) & 0xFF0000);
+        cmd(0x9C, FB & 0xFFFFFF);
+        cmd(0x9D, ((FB >> 8) & 0xFF0000) | 480);
+        cmd(0x12, 3u | (7u << 2) | (3u << 5) | (3u << 7));     /* float uv, 8888, float normal, float xyz */
+        cmd(0x01, VERTS & 0xFFFFFF);
+        fcmd(0x42, 240.0f);  fcmd(0x43, -136.0f);
+        fcmd(0x45, 2048.0f); fcmd(0x46, 2048.0f);
+        cmd(0x4C, (2048 - 240) << 4);
+        cmd(0x4D, (2048 - 136) << 4);
+        cmd(0x1E, 1);
+        cmd(0xA0, TEX & 0xFFFFFF);
+        cmd(0xA8, ((TEX >> 8) & 0xFF0000) | 2);
+        cmd(0xB8, (1u << 8) | 1u);
+        cmd(0xC3, 3);
+        cmd(0xC9, 3);                                           /* replace */
+        if (mode == 1) {
+            cmd(0xC0, 1u | (1u << 8));                          /* texture matrix, from the UVs */
+            cmd(0x40, 0);
+            const float m[12] = { 1, 0, 0,  0, 1, 0,  0, 0, 0,  1, 1, 2 };
+            for (int k = 0; k < 12; k++) fcmd(0x41, m[k]);
+        } else {
+            cmd(0xC0, 2);                                       /* environment map */
+            cmd(0xC1, 1u << 8);                                 /* lights 0 and 1 */
+            fcmd(0x63, 0); fcmd(0x64, 0.8660254f); fcmd(0x65, 0.5f);
+            fcmd(0x66, 0); fcmd(0x67, 0); fcmd(0x68, -1.0f);
+        }
+        const float sq[4][4] = { { -0.5f, 0.5f, 0, 0 }, { 0.5f, 0.5f, 1, 0 }, { -0.5f, -0.5f, 0, 1 }, { 0.5f, -0.5f, 1, 1 } };
+        for (int i = 0; i < 4; i++) {
+            const uint32_t a = VERTS + (uint32_t)i * 36;       /* u v, colour, nx ny nz, x y z */
+            psp_write32(a, fbits(sq[i][2]));
+            psp_write32(a + 4, fbits(sq[i][3]));
+            psp_write32(a + 8, 0xFFFFFFFFu);
+            psp_write32(a + 12, 0); psp_write32(a + 16, 0); psp_write32(a + 20, fbits(1.0f));
+            psp_write32(a + 24, fbits(sq[i][0]));
+            psp_write32(a + 28, fbits(sq[i][1]));
+            psp_write32(a + 32, 0);
+        }
+        cmd(0x04, (4u << 16) | 4);
+        end_list();
+        const uint32_t want = mode == 1 ? 0xFF000100u : 0xFF000080u;
+        CHECK(pixel(130, 75) == want && pixel(350, 200) == want && pixel(240, 136) == want,
+              "TMAP mode %d: 0x%08X 0x%08X 0x%08X", mode, pixel(130, 75), pixel(350, 200), pixel(240, 136));
+    }
+}
+
+/* Patches: 4x4 control points evenly over the square (-0.5, 0.5)-(0.5, -0.5),
+ * red rising by thirds from the left column to the right. A Bezier patch and
+ * a spline with both edges open are the same surface: the square at (120,
+ * 68)-(360, 204), red 0 at the left edge, 255 at the right, half in the middle. */
+static void test_patches(void) {
+    for (int spline = 0; spline < 2; spline++) {
+        psp_ge_reset();
+        clear_fb();
+        g_pc = 0;
+        cmd(0x10, (VERTS >> 8) & 0xFF0000);
+        cmd(0x9C, FB & 0xFFFFFF);
+        cmd(0x9D, ((FB >> 8) & 0xFF0000) | 480);
+        cmd(0x12, (7u << 2) | (3u << 7));               /* 8888, float xyz */
+        cmd(0x01, VERTS & 0xFFFFFF);
+        fcmd(0x42, 240.0f);  fcmd(0x43, -136.0f);
+        fcmd(0x45, 2048.0f); fcmd(0x46, 2048.0f);
+        cmd(0x4C, (2048 - 240) << 4);
+        cmd(0x4D, (2048 - 136) << 4);
+        cmd(0x50, 1);                                   /* Gouraud */
+        cmd(0x36, (8u << 8) | 8u);                      /* PSUB 8 x 8 */
+        for (int r = 0; r < 4; r++)
+            for (int c = 0; c < 4; c++) {
+                const uint32_t a = VERTS + (uint32_t)(r * 4 + c) * 16;
+                psp_write32(a, 0xFF000000u | (uint32_t)(c * 85));
+                psp_write32(a + 4, fbits(-0.5f + (float)c / 3.0f));
+                psp_write32(a + 8, fbits(0.5f - (float)r / 3.0f));
+                psp_write32(a + 12, 0);
+            }
+        cmd(spline ? 0x06 : 0x05, (spline ? 3u << 16 | 3u << 18 : 0) | (4u << 8) | 4u);
+        end_list();
+        const uint32_t mid = pixel(240, 136);
+        CHECK((mid & 0xFFFFFF00u) == 0xFF000000u && (mid & 0xFF) >= 126 && (mid & 0xFF) <= 129,
+              "%s: half red in the middle: 0x%08X", spline ? "spline" : "Bezier", mid);
+        CHECK((pixel(122, 136) & 0xFF) < 8 && (pixel(358, 136) & 0xFF) > 247,
+              "%s: dark at the left, full at the right: 0x%08X 0x%08X", spline ? "spline" : "Bezier",
+              pixel(122, 136), pixel(358, 136));
+        CHECK(pixel(115, 136) == EMPTY && pixel(240, 64) == EMPTY && pixel(365, 136) == EMPTY,
+              "%s: nothing outside the square: 0x%08X 0x%08X 0x%08X", spline ? "spline" : "Bezier",
+              pixel(115, 136), pixel(240, 64), pixel(365, 136));
     }
 }
 
@@ -605,6 +828,41 @@ static void begin_tex_list(int fmt, int logw, int logh, int swizzle) {
 /* An 8888 4x4 texture whose texel (x, y) is 0xFF0000xy-ish: unique per texel,
  * so a sampling error names the texel it picked. */
 static uint32_t texel_id(int x, int y) { return 0xFF000000u | (uint32_t)(y * 16 + x + 1) * 0x010101u; }
+
+/* Mip levels: an 8x8 red level 0 and a 4x4 green level 1. Drawn 1:1 the
+ * sprite takes level 0; drawn at half size (two texels a pixel, log2 1.0)
+ * level 1; with no levels in TMODE, or no mipmap filter in TFLT (bit 2),
+ * always level 0. A constant TEXLEVEL bias of half a level with TFLT's mip
+ * blend gives half of each. */
+static void test_mip(void) {
+    const uint32_t L1 = TEX + 0x1000;
+    for (int i = 0; i < 64; i++) psp_write32(TEX + (uint32_t)i * 4, 0xFF0000FFu);
+    for (int i = 0; i < 16; i++) psp_write32(L1 + (uint32_t)i * 4, 0xFF00FF00u);
+    static const struct { int size, levels, level_cmd, tflt; uint32_t want; const char *what; } c[] = {
+        { 8, 1, 0, 4, 0xFF0000FFu, "1:1 takes level 0" },
+        { 4, 1, 0, 4, 0xFF00FF00u, "half size takes level 1" },
+        { 4, 0, 0, 4, 0xFF0000FFu, "no levels in TMODE: level 0" },
+        { 4, 1, 0, 0, 0xFF0000FFu, "no mipmap filter in TFLT: level 0" },
+        { 8, 1, (8 << 16) | 1, 6, 0xFF007F7Fu, "a bias of half a level, blended" },
+    };
+    for (size_t k = 0; k < sizeof c / sizeof c[0]; k++) {
+        psp_ge_reset();
+        clear_fb();
+        begin_tex_list(3, 3, 3, 0);
+        cmd(0xC2, (uint32_t)c[k].levels << 16);    /* TMODE: highest level */
+        cmd(0xA1, L1 & 0xFFFFFF);                  /* TBP1 */
+        cmd(0xA9, ((L1 >> 8) & 0xFF0000) | 4);     /* TBW1 */
+        cmd(0xB9, (2u << 8) | 2u);                 /* TSIZE1: 4x4 */
+        cmd(0xC6, (uint32_t)c[k].tflt);            /* TFLT */
+        cmd(0xC8, (uint32_t)c[k].level_cmd);       /* TEXLEVEL */
+        cmd(0xC9, (1u << 8) | 3);                  /* TFUNC replace */
+        tvertex(0, 10, 20, 0, 0, 0xFFFFFFFFu);
+        tvertex(1, 10 + c[k].size, 20 + c[k].size, 8, 8, 0xFFFFFFFFu);
+        cmd(0x04, (6u << 16) | 2);
+        end_list();
+        CHECK(pixel(11, 21) == c[k].want, "%s: 0x%08X", c[k].what, pixel(11, 21));
+    }
+}
 
 static void test_textured_sprite(void) {
     for (int y = 0; y < 4; y++)
@@ -1441,6 +1699,12 @@ int main(void) {
     test_clipping();
     test_transformed_quad();
     test_skinning();
+    test_bbox();
+    test_fog_inf();
+    test_ge_signal();
+    test_mip();
+    test_uv_gen();
+    test_patches();
     test_near_clip();
     test_sprite_behind();
     test_perspective_texture();

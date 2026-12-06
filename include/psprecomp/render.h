@@ -37,6 +37,8 @@ typedef struct {
     float    pos[3];         /* model space (after morphing and skinning), before WORLD */
     float    fog;            /* fog factor: 1 none, 0 all fog colour, from
                                 (view z + FOG1) * FOG2; 1 unless fog is on */
+    float    q;              /* texture projection (psp_draw_state.tex_proj): u and v
+                                are divided by q at each pixel; 1 otherwise */
 } psp_vertex;
 
 /* The transform a transformed primitive went through. Matrices are in the
@@ -55,6 +57,11 @@ typedef struct {
 /* Clip space to a screen position, as the GE rounds it (12.4). Returns 0
  * for a point behind the eye, leaving `out` alone. */
 int psp_project(const psp_xform *xf, const float clip[4], psp_vertex *out);
+
+/* A vertex's fog, (view z + FOG1) * FOG2, unclamped. An infinite or NaN FOG1
+ * gives 0 or 1 for the whole draw and an infinite or NaN FOG2 a slope of
+ * +-262144, so infinities never meet (PPSSPP's TransformUnit). */
+float psp_fog(const psp_xform *xf, float view_z);
 
 /* A position in 1/16 pixels to int, floored and held within +-2^29 (2^25
  * pixels): a vertex just in front of the eye projects billions of pixels
@@ -97,8 +104,16 @@ typedef struct {
     int      tex_fmt;        /* TPSM */
     int      tex_swizzle;    /* TMODE bit 0 */
     int      tex_clamp_u, tex_clamp_v;   /* TWRAP */
-    int      tex_min_linear; /* TFLT bit 0: minify bilinearly (mipmap bits ignored) */
+    int      tex_min_linear; /* TFLT bit 0: minify bilinearly */
     int      tex_mag_linear; /* TFLT bit 8: magnify bilinearly */
+    int      tex_mip_linear; /* TFLT bit 1: blend between two mip levels */
+    int      tex_levels;     /* TMODE bits 16-18: the highest mip level; 0 unless TFLT bit 2 */
+    uint32_t tex_mip_addr[8];/* TBP0-7 + TBW0-7 high byte, per level */
+    int      tex_mip_bw[8], tex_mip_w[8], tex_mip_h[8];
+    int      tex_level_mode; /* TEXLEVEL bits 0-1: 0 auto, 1 constant, 2 slope */
+    int      tex_level_bias; /* TEXLEVEL bits 16-23, signed, in 1/16 levels */
+    float    tex_lod_slope;  /* TEXLODSLOPE */
+    int      tex_proj;       /* TMAP mode 1 (texture matrix), transformed: divide u and v by q */
     int      tex_func;       /* TFUNC bits 0-2 */
     int      tex_alpha;      /* TFUNC bit 8: texture alpha is used */
     int      tex_double;     /* TFUNC bit 16: colour doubling */
@@ -224,6 +239,11 @@ uint32_t psp_color_expand(uint32_t px, int fmt);
 /* The texel at integer coordinates (x, y), wrapped or clamped, as 0xAABBGGRR.
  * Anything undecodable returns opaque magenta and is counted. */
 uint32_t psp_tex_fetch(const psp_draw_state *st, int x, int y);
+/* The mip level and filter for a pixel (PPSSPP's CalculateSamplingParams):
+ * from the texels per pixel along x (u) and y (v) in auto mode, from the
+ * pixel's w and TEXLODSLOPE in slope mode, plus TEXLEVEL's bias. Returns 1 to
+ * filter bilinearly; *level and *frac (1/16, toward level + 1) may be NULL. */
+int psp_tex_select(const psp_draw_state *st, float dudx, float dvdy, float w, int *level, int *frac);
 uint64_t psp_render_unsupported_texels(void);
 
 #endif
