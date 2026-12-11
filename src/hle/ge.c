@@ -25,6 +25,7 @@
  */
 
 #include "psprecomp/hle.h"
+#include "psprecomp/log.h"
 #include "psprecomp/render.h"
 
 #include <math.h>
@@ -535,7 +536,7 @@ static int trace_frame(void) {
 
 static void draw_prim(uint32_t type, uint32_t count) {
     if (trace_frame())
-        fprintf(stderr, "GE prim %u x%u vtype %06X vaddr %08X tex %d fmt %d %dx%d bw %d at %08X sw %d func %d clut fmt %d blend %d atest %d clear %d z %d/%d/%d\n",
+        psp_log("GE prim %u x%u vtype %06X vaddr %08X tex %d fmt %d %dx%d bw %d at %08X sw %d func %d clut fmt %d blend %d atest %d clear %d z %d/%d/%d\n",
                 type, count, g_ge.vtype, g_ge.vaddr, g_ds.tex_enable, g_ds.tex_fmt, g_ds.tex_w, g_ds.tex_h,
                 g_ds.tex_bw, g_ds.tex_addr, g_ds.tex_swizzle, g_ds.tex_func, g_ds.clut_fmt, g_ds.blend,
                 g_ds.atest, g_ds.clear, g_ds.ztest, g_ds.zfunc, g_ds.zwrite);
@@ -569,10 +570,10 @@ static void draw_prim(uint32_t type, uint32_t count) {
     else     g_ge.vaddr += count * (uint32_t)stride;
 
     if (trace_frame()) {
-        fprintf(stderr, "  mat %08X cbp %08X lt %d tex0 %08X\n", g_material, g_cbp, g_lt.enable,
+        psp_log("  mat %08X cbp %08X lt %d tex0 %08X\n", g_material, g_cbp, g_lt.enable,
                 psp_read32(g_ds.tex_addr));
         for (uint32_t k = 0; k < n && k < 16; k++)
-            fprintf(stderr, "  v%u (%d,%d,%.0f) rgba %08X uv %.1f %.1f texel %08X\n", k, v[k].x, v[k].y,
+            psp_log("  v%u (%d,%d,%.0f) rgba %08X uv %.1f %.1f texel %08X\n", k, v[k].x, v[k].y,
                     (double)v[k].z, v[k].rgba, v[k].u, v[k].v, psp_tex_fetch(&g_ds, (int)v[k].u, (int)v[k].v));
     }
     if (n) psp_render_current()->draw((int)type, v, (int)n, &g_ds);
@@ -603,7 +604,7 @@ static void run_list(ge_queue *q) {
         uint32_t arg  = word & 0x00FFFFFF;
         q->list += 4;
         g_ge.commands++;
-        if (trace_frame()) fprintf(stderr, "GE @%08X %02X %06X\n", q->list - 4, cmd, arg);
+        if (trace_frame()) psp_log("GE @%08X %02X %06X\n", q->list - 4, cmd, arg);
 
         switch (cmd) {
         case GE_NOP:

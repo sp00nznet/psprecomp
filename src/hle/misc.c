@@ -8,6 +8,7 @@
  */
 
 #include "psprecomp/hle.h"
+#include "psprecomp/log.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -91,7 +92,7 @@ static void hle_ExitGame(void) {
     /* A game calling this is finished. Recording it rather than terminating
      * the process lets the host report what happened and dump its counters. */
     g_exit_requested = 1;
-    fprintf(stderr, "psprecomp: the game called sceKernelExitGame\n");
+    psp_log("psprecomp: the game called sceKernelExitGame\n");
     psp_ret(SCE_KERNEL_ERROR_OK);
 }
 
@@ -226,7 +227,7 @@ uint64_t psp_audio_blocks(void) { return g_audio_blocks; }
 
 static void hle_ChReserve(void) {
     if (getenv("PSPRECOMP_TRACE_SAS"))
-        fprintf(stderr, "audio: ChReserve ch %d samples %u format %u\n",
+        psp_log("audio: ChReserve ch %d samples %u format %u\n",
                 (int)psp_arg(0), psp_arg(1), psp_arg(2));
     /* (channel, samplecount, format) -- channel -1 means "any". */
     int32_t ch = (int32_t)psp_arg(0);
@@ -282,7 +283,7 @@ static void hle_OutputBlocking(void) {
     uint32_t samples = ch < AUDIO_CHANNELS ? g_audio[ch].samples : 0;
     static int traced;
     if (getenv("PSPRECOMP_TRACE_SAS") && traced++ < 4)
-        fprintf(stderr, "audio: OutputBlocking ch %u samples %u buf 0x%08X\n", ch, samples, psp_arg(2));
+        psp_log("audio: OutputBlocking ch %u samples %u buf 0x%08X\n", ch, samples, psp_arg(2));
     hle_Output();
     const uint64_t play_us = (uint64_t)samples * 1000000u / 44100u;
 #if PSPRECOMP_REAL_THREADS
@@ -307,7 +308,7 @@ static void hle_SetChannelDataLen(void) {
     if (ch >= AUDIO_CHANNELS) { psp_ret(0x80260003); return; }   /* invalid channel */
     g_audio[ch].samples = psp_arg(1);
     if (getenv("PSPRECOMP_TRACE_SAS"))
-        fprintf(stderr, "audio: SetChannelDataLen ch %u samples %u\n", ch, psp_arg(1));
+        psp_log("audio: SetChannelDataLen ch %u samples %u\n", ch, psp_arg(1));
     psp_ret(SCE_KERNEL_ERROR_OK);
 }
 
