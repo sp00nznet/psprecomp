@@ -397,6 +397,39 @@ static void test_vmmul_orientation(void) {
     CHECK_F(out[1][1], 44.0f, "plain vmmul is A^T*B: row 1 col 1");
 }
 
+/* A 2x2 / 3x3 matrix operand may start inside its 4x4 matrix: the low two bits
+ * of the register number pick the first column and bit 6 the first row. The
+ * operand used to start at column 0, row 0 whatever the encoding said. */
+static void test_submatrix_offsets(void) {
+    float m[4][4], out[4][4], zero[4][4] = {{0}};
+    for (int c = 0; c < 4; c++)
+        for (int r = 0; r < 4; r++) m[c][r] = (float)(c * 4 + r + 1);
+    set_matrix(0x10, 4, m);
+    set_matrix(0x14, 4, zero);
+    psp_vmmov(0x15, 0x11, 3);          /* 3x3 from column 1 to column 1 */
+    get_matrix(0x14, 4, out);
+    for (int c = 0; c < 4; c++)
+        for (int r = 0; r < 4; r++)
+            CHECK_F(out[c][r], (c >= 1 && r < 3) ? m[c][r] : 0.0f, "vmmov 3x3 at column 1");
+
+    set_matrix(0x14, 4, zero);
+    psp_vmmov(0x14, 0x11, 2);          /* 2x2 from column 1 to column 0 */
+    get_matrix(0x14, 4, out);
+    for (int c = 0; c < 4; c++)
+        for (int r = 0; r < 4; r++)
+            CHECK_F(out[c][r], (c < 2 && r < 2) ? m[c + 1][r] : 0.0f, "vmmov 2x2 from column 1");
+
+    set_matrix(0x14, 4, zero);
+    psp_vmmov(0x54, 0x50, 2);          /* row bit set on both: the same rows move */
+    int s[4], d[4];
+    for (int c = 0; c < 2; c++) {
+        psp_vfpu_regs(0x50 | c, 2, s);
+        psp_vfpu_regs(0x54 | c, 2, d);
+        for (int r = 0; r < 2; r++)
+            CHECK_F(psp_cpu.v[d[r]], psp_cpu.v[s[r]], "vmmov 2x2 with the row bit");
+    }
+}
+
 static void test_matrix_transform(void) {
     psp_vfpu_reset();
     float m[4][4], v[4];
@@ -562,6 +595,7 @@ int main(void) {
     test_more_ops();
     test_compare();
     test_matrix_ops();
+    test_submatrix_offsets();
     test_matrix_transform();
     test_vmmul_orientation();
     test_conversions();

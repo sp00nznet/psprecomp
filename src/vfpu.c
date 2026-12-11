@@ -492,14 +492,15 @@ void psp_vrot(uint32_t vd, uint32_t vs, uint32_t imm, int size) {
  * ops use keeps the two consistent -- which matters because a game builds a
  * matrix with these and then transforms with vtfm. */
 static void matrix_cols(uint32_t vd, int size, int cols[4][4]) {
-    /* Build a fresh vector register per column: matrix, column index, row 0.
-     * An earlier version modified bits 6:5 of the incoming register, which
-     * varies the *row* field and so walked rows while claiming to walk
-     * columns -- every matrix op addressed the wrong elements. */
+    /* Build a fresh vector register per column, preserving submatrix column
+     * (vd & 3) and row (bit 6) offsets for 2x2 / 3x3 submatrices (e.g. Sony
+     * SDK memcpy_vfpu uses vmmov.t E000, E110 for unaligned copies). */
     const uint32_t mtx       = (vd >> 2) & 7;
+    const uint32_t col0      = (size == 4) ? 0u : (vd & 3u);
     const uint32_t transpose = (vd >> 5) & 1;
+    const uint32_t row_bit   = (size == 4) ? 0u : (vd & 0x40u);
     for (int c = 0; c < size; c++) {
-        uint32_t vreg = (mtx << 2) | (uint32_t)c | (transpose << 5);
+        uint32_t vreg = (mtx << 2) | ((col0 + (uint32_t)c) & 3u) | (transpose << 5) | row_bit;
         psp_vfpu_regs(vreg, size, cols[c]);
     }
 }
