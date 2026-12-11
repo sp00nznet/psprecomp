@@ -163,6 +163,9 @@ void psp_io_init(void);
 void psp_io_register(void);
 void psp_io_reset(void);
 void psp_io_set_root(const char *root);
+/* disc0:/umd0: live under <disc_root>/disc and take their raw-sector LBAs from
+ * <disc_root>/disc_lba.txt ("guest-path LBA" per line). NULL or "" returns to the root. */
+void psp_io_set_disc_root(const char *disc_root);
 uint64_t psp_io_bytes_read(void);
 
 void psp_misc_init(void);
