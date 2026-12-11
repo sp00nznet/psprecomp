@@ -129,18 +129,22 @@ void psp_hle_dump_recent(FILE *out) {
 static uint64_t g_unimpl_total;
 static uint64_t g_unimpl_logged;
 
+void (*psp_hle_trace_hook)(uint32_t nid, const char *name);
+
 void psp_hle_call(uint32_t nid) {
     if (nid == 0x237DBD4Fu)
         psp_log("psp_hle_call ENTERED for 0x237DBD4F (%d entries registered)\n", g_count);
     for (int i = 0; i < g_count; i++) {
         if (g_entry[i].nid == nid) {
             g_calls[i]++;
+            if (psp_hle_trace_hook) psp_hle_trace_hook(nid, g_entry[i].name);
             g_fn[i]();
             if (psp_cpu.r[PSP_REG_V0] == 0) note_zero(nid, g_entry[i].name);
             return;
         }
     }
     note_zero(nid, NULL);
+    if (psp_hle_trace_hook) psp_hle_trace_hook(nid, NULL);
 
     /* Unimplemented. Naming the function is the whole point — bringing a game
      * up is largely the process of watching this message stop appearing, and
