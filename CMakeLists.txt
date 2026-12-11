@@ -33,6 +33,7 @@ endif()
 # --- the runtime library ------------------------------------------------------
 
 add_library(psprecomp STATIC
+    src/log.c
     src/cpu.c
     src/mem.c
     src/dispatch.c
@@ -52,6 +53,7 @@ add_library(psprecomp STATIC
     src/hle/sascore.c
     src/hle/iofilemgr.c
     src/hle/misc.c
+    src/hle/perf.c
 )
 
 target_include_directories(psprecomp PUBLIC

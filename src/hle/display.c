@@ -11,6 +11,7 @@
  */
 
 #include "psprecomp/hle.h"
+#include "psprecomp/perf.h"
 #include "psprecomp/render.h"
 
 #include <stdio.h>
@@ -108,6 +109,7 @@ static void hle_SetFrameBuf(void) {
  * threads that feed that loop run. */
 static void hle_WaitVblank(void) {
     g_vblank_count++;
+    psp_perf_frame();
     /* A frame boundary is the guest asking for time to pass, so it is the third
      * point where an interrupt is delivered (src/hle/intrman.c) -- and, on one
      * CPU, the most natural place to hand the CPU over. */

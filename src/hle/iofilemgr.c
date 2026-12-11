@@ -10,6 +10,7 @@
  */
 
 #include "psprecomp/hle.h"
+#include "psprecomp/log.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -95,7 +96,7 @@ static void hle_Open(void) {
     uint32_t name = psp_arg(0);
     if (!name) {
         if (getenv("PSPRECOMP_TRACE_IO"))
-            fprintf(stderr, "io: open (null): invalid argument\n");
+            psp_log("io: open (null): invalid argument\n");
         psp_ret(0x80010016u);  /* EINVAL; address zero may still be mapped */
         return;
     }
@@ -105,7 +106,7 @@ static void hle_Open(void) {
      * successfully, handing the guest a file descriptor that cannot read data. */
     if (!guest[0]) {
         if (getenv("PSPRECOMP_TRACE_IO"))
-            fprintf(stderr, "io: open (empty): not found\n");
+            psp_log("io: open (empty): not found\n");
         psp_ret(0x80010002u);  /* ENOENT */
         return;
     }
@@ -122,7 +123,7 @@ static void hle_Open(void) {
     /* PSPRECOMP_TRACE_IO=1 names every open and whether it worked. A game
      * that cannot find its assets usually does not crash; it waits. */
     if (getenv("PSPRECOMP_TRACE_IO"))
-        fprintf(stderr, "io: open \"%s\" -> \"%s\" flags 0x%X: %s\n",
+        psp_log("io: open \"%s\" -> \"%s\" flags 0x%X: %s\n",
                 guest, host, flags, f ? "ok" : "not found");
     if (!f) {
         /* A failed open is normal (a game probing for a save file) and is not
@@ -262,7 +263,7 @@ static void hle_Write(void) {
     /* fd 1 and 2 are stdout/stderr: a game writing there is talking to us. */
     int32_t fd = (int32_t)psp_arg(0);
     if (fd == 1 || fd == 2) {
-        for (uint32_t i = 0; i < size; i++) fputc(psp_read8(src + i), stderr);
+        for (uint32_t i = 0; i < size; i++) psp_log_putc(psp_read8(src + i));
         psp_ret(size);
         return;
     }
