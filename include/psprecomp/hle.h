@@ -58,6 +58,9 @@ uint64_t psp_hle_zero_calls(void);
  * Unimplemented NIDs are counted individually too. */
 void psp_hle_dump_counts(FILE *out, int limit);
 
+/* Firmware calls made so far, implemented or not. */
+uint64_t psp_hle_calls_total(void);
+
 /* Every registered entry, for the coverage report a game repo wants: which of
  * a module's imports actually exist yet. */
 typedef struct {

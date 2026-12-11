@@ -105,3 +105,7 @@ add_executable(test_log test_log.c)
 target_link_libraries(test_log PRIVATE psprecomp)
 add_test(NAME log COMMAND test_log)
 set_tests_properties(log PROPERTIES ENVIRONMENT "PSPRECOMP_LOG=0")
+
+add_executable(test_perf test_perf.c)
+target_link_libraries(test_perf PRIVATE psprecomp)
+add_test(NAME perf COMMAND test_perf)

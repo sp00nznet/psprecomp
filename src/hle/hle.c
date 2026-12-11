@@ -187,6 +187,12 @@ void psp_hle_unimplemented_reset(void) {
 
 uint64_t psp_hle_zero_calls(void) { return g_zero_n; }
 
+uint64_t psp_hle_calls_total(void) {
+    uint64_t n = g_unimpl_total;
+    for (int i = 0; i < g_count; i++) n += g_calls[i];
+    return n;
+}
+
 /* Every firmware function called, busiest first. A game that is slow rather
  * than stuck shows here what it is spending its calls on. */
 void psp_hle_dump_counts(FILE *out, int limit) {
