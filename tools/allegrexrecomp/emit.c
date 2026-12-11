@@ -666,6 +666,13 @@ static void mark_labels(ectx *c, const a_func *fn) {
          * back to it has somewhere to land through dispatch; see jr $ra. */
         if (in.is_call && !in.is_get_pc && owned_by(an, a + 8, owner))
             c->is_label[widx(an, a + 8)] = 1;
+        /* A call that ends the body returns into whatever follows: when that
+         * is the middle of another body, it needs a label for the fall-out
+         * (emit_function) to reach it through its thunk. */
+        else if (in.is_call && !in.is_get_pc && a + 8 == fn->end &&
+                 a + 8 < an->base + an->size && !is_function(an, a + 8) &&
+                 an->owner[widx(an, a + 8)] != A_NO_OWNER)
+            c->is_label[widx(an, a + 8)] = 1;
     }
 
     /* A delay slot can also be somebody's branch target. Arriving through the

@@ -316,6 +316,35 @@ static void check_jalr_body_continuation(void) {
     }
 }
 
+/* A body that ends in a call returns to fn->end. When that address is the middle
+ * of another body, it has to be a label, or the fall-out finds nothing to
+ * continue at and the body returns silently, skipping the epilogue there. */
+static void check_call_ends_body(void) {
+    static const uint32_t JAL_MID[] = {
+        0x0C201040u,   /* 08804000  jal   0x08804100  -- last instruction of the body */
+        0x00000000u,   /* 08804004  nop (slot) */
+        0x24420001u,   /* 08804008  addiu $v0,$v0,1   -- middle of the body below */
+        0x03E00008u,   /* 0880400C  jr    $ra */
+        0x00000000u,
+    };
+    uint32_t owners[5] = { BASE, BASE, BASE + 0x0Cu, BASE + 0x0Cu, BASE + 0x0Cu };
+    a_func funcs[2];
+    memset(funcs, 0, sizeof funcs);
+    funcs[0].addr = BASE;          funcs[0].start = BASE;
+    funcs[0].end  = BASE + 0x08u;  funcs[0].insns = 2;
+    funcs[1].addr = BASE + 0x0Cu;  funcs[1].start = BASE + 0x08u;
+    funcs[1].end  = BASE + 0x14u;  funcs[1].insns = 3;
+    funcs[1].has_return = 1;
+    a_analysis an;
+    hand_built(&an, owners, 5, funcs, 2, JAL_MID);
+    char *src = emit_case(&an, "t_jal_mid");
+    if (src) {
+        expect_contains(src, "psp_at_08804008();",
+                        "a body ending in jal continues at the return site");
+        free(src);
+    }
+}
+
 static void check_slot_of_another_body(void) {
     /* Case one: a conditional branch whose delay slot is another body's first
      * instruction. On the previous behaviour this body ended in a silent
@@ -1287,6 +1316,7 @@ int main(void) {
     }
 
     check_fall_out();
+    check_call_ends_body();
     check_jalr_body_continuation();
     check_slot_of_another_body();
     check_taken_path_runs_the_slot();
