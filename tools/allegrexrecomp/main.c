@@ -35,6 +35,7 @@ static int usage(void) {
         "  allegrexrecomp cover   <file>\n"
         "  allegrexrecomp funcs   <file> [--list] [--base <addr>]\n"
         "  allegrexrecomp emit    <file> <outdir> [prefix] [--base <addr>] [--hints <path>]\n"
+        "                         [--extern <hexaddr>]...\n"
         "  allegrexrecomp dump    <file> <addr>\n"
         "  allegrexrecomp relocate <file> <base> <out>\n"
         "  allegrexrecomp decrypt <file> [--keys <path>]\n"
@@ -755,7 +756,7 @@ static int cmd_funcs(const char *path, int list, uint32_t base) {
 /* ---- the emitter --------------------------------------------------------- */
 
 static int cmd_emit(const char *path, const char *outdir, const char *prefix, uint32_t base,
-                    const char *hintspath) {
+                    const char *hintspath, const uint32_t *ext, int next) {
     psp_blob b;
     elf_info e;
     a_analysis an;
@@ -801,12 +802,15 @@ static int cmd_emit(const char *path, const char *outdir, const char *prefix, ui
     }
 
     emit_opts o;
+    memset(&o, 0, sizeof o);
     o.outdir = outdir;
     o.prefix = prefix ? prefix : "recomp";
     o.module = module;
     o.imports = imp;
     o.nimports = nimp;
     o.hints = hintspath ? &hints : NULL;
+    o.externs = ext;
+    o.nexterns = next;
 
     printf("module:     %s\n", module);
     printf("functions:  %d\n", an.nfuncs);
@@ -1120,18 +1124,25 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(cmd, "emit")) {
         if (argc < 4) return usage();
-        /* [prefix] [--base <addr>] [--hints <path>], in any order: the prefix
-         * stays optional so every existing command line keeps working. */
+        /* [prefix] [--base <addr>] [--hints <path>] [--extern <hexaddr>]..., in any
+         * order: the prefix stays optional so every existing command line keeps
+         * working. --extern names the functions the host wraps (see emit.h). */
         const char *prefix = NULL;
+        uint32_t ext[256];
+        int next = 0;
         const char *hintspath = NULL;
         uint32_t base = 0;
         for (int i = 4; i < argc; i++) {
             if (!strcmp(argv[i], "--hints") && i + 1 < argc) { hintspath = argv[++i]; continue; }
             if (!strcmp(argv[i], "--base") && i + 1 < argc) { base = (uint32_t)strtoul(argv[++i], NULL, 0); continue; }
+            if (!strcmp(argv[i], "--extern") && i + 1 < argc && next < 256) {
+                ext[next++] = (uint32_t)strtoul(argv[++i], NULL, 16);
+                continue;
+            }
             if (!prefix && argv[i][0] != '-') { prefix = argv[i]; continue; }
             return usage();
         }
-        return cmd_emit(argv[2], argv[3], prefix, base, hintspath);
+        return cmd_emit(argv[2], argv[3], prefix, base, hintspath, ext, next);
     }
     if (!strcmp(cmd, "dump")) {
         if (argc < 4) return usage();

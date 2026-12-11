@@ -665,6 +665,7 @@ static char *emit_synthetic(const char *prefix, const uint32_t *words, size_t nw
     if (nfuncs_out) *nfuncs_out = an.nfuncs;
 
     emit_opts o;
+    memset(&o, 0, sizeof o);
     o.outdir = ".";
     o.prefix = prefix;
     o.module = "synthetic";
@@ -1087,7 +1088,50 @@ static void check_loop_hook(void) {
     }
 }
 
+/* A function the host wraps (--wrap=psp_func_<addr>) that calls itself: the
+ * definition leaves the numbered unit and goes alone in <prefix>_ext_<ADDR>.c,
+ * so the call to it from the units crosses a file, which is what the linker's
+ * wrap needs. */
+static const uint32_t SELF_CALL[] = {
+    0x0E201000u,   /* 08804000  jal   0x08804000 */
+    0x00000000u,   /* 08804004  nop */
+    0x03E00008u,   /* 08804008  jr    $ra */
+    0x00000000u,   /* 0880400C  nop */
+};
+
+static void check_extern(void) {
+    uint32_t owners[4] = { BASE, BASE, BASE, BASE };
+    a_func funcs[1];
+    memset(funcs, 0, sizeof funcs);
+    funcs[0].addr = BASE; funcs[0].start = BASE; funcs[0].end = BASE + 0x10u;
+    funcs[0].insns = 4; funcs[0].has_return = 1;
+    a_analysis an;
+    hand_built(&an, owners, 4, funcs, 1, SELF_CALL);
+
+    char *plain = emit_case(&an, "t_noext");
+    CHECK(plain && strstr(plain, "void psp_func_08804000(void)"), "without --extern the function is in its unit");
+    free(plain);
+
+    uint32_t ext[1] = { BASE };
+    emit_opts o;
+    memset(&o, 0, sizeof o);
+    o.outdir = ".";
+    o.prefix = "t_ext";
+    o.module = "synthetic";
+    o.externs = ext;
+    o.nexterns = 1;
+    CHECK(a_emit(&an, &o) == 0, "extern emission succeeds");
+    char *unit = slurp("./t_ext_funcs_000.c", NULL);
+    char *alone = slurp("./t_ext_ext_08804000.c", NULL);
+    CHECK(unit && !strstr(unit, "void psp_func_08804000(void)"), "the numbered unit no longer defines it");
+    CHECK(alone && strstr(alone, "void psp_func_08804000(void)"), "it is defined alone in t_ext_ext_08804000.c");
+    CHECK(alone && strstr(alone, "#include \"t_ext_funcs.h\""), "that file includes the shared header");
+    free(unit);
+    free(alone);
+}
+
 int main(void) {
+    check_extern();
     uint8_t code[sizeof CODE];
     for (size_t i = 0; i < sizeof CODE / sizeof CODE[0]; i++) {
         code[i * 4 + 0] = (uint8_t)(CODE[i]);
@@ -1112,6 +1156,7 @@ int main(void) {
           (unsigned long long)an.insns);
 
     emit_opts o;
+    memset(&o, 0, sizeof o);
     o.outdir = ".";
     o.prefix = "t_emit";
     o.module = "synthetic";
@@ -1254,6 +1299,7 @@ int main(void) {
     CHECK(a_discover(&an2, &seed2, 1) == 0, "vfim discovery runs");
 
     emit_opts o2;
+    memset(&o2, 0, sizeof o2);
     o2.outdir = ".";
     o2.prefix = "t_vfim";
     o2.module = "synthetic";
