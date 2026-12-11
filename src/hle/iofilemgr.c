@@ -35,7 +35,7 @@
 #define PSP_O_CREAT  0x0200
 #define PSP_O_TRUNC  0x0400
 
-typedef struct { FILE *f; int used; } io_file;
+typedef struct { FILE *f; int used; int raw; uint64_t lba; } io_file;
 
 typedef struct {
     int used;
@@ -52,10 +52,56 @@ typedef struct {
 static io_file g_file[MAX_FILES];
 static io_dir  g_dir[MAX_DIRS];
 static char    g_root[512];
+static char    g_disc_root[512];   /* where disc0: lives when it is not <root>/disc */
 static uint64_t g_bytes_read;
+
+/* Raw UMD sectors. A title's disc check can Getstat a container, open the raw
+ * device (umd0:), seek it to the file's start LBA and read sectors back; serving
+ * those sectors out of the extracted file is enough to satisfy it. The start LBAs
+ * are the player's own disc's, so they are data, not code: <root>/disc_lba.txt
+ * (or <disc_root>/disc_lba.txt) holds one "guest-path LBA" per line, '#' starts a
+ * comment. Without the file there are no containers and the raw device is empty. */
+#define MAX_LBA 64
+static struct { char guest[160]; uint64_t lba; } g_disc_lba[MAX_LBA];
+static int g_nlba;
+
+static void load_disc_lba(const char *root) {
+    char path[600];
+    g_nlba = 0;
+    snprintf(path, sizeof path, "%s/disc_lba.txt", root);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[400];
+    while (g_nlba < MAX_LBA && fgets(line, sizeof line, f)) {
+        char *hash = strchr(line, '#');
+        if (hash) *hash = '\0';
+        char guest[160];
+        unsigned long long lba;
+        if (sscanf(line, "%159s %llu", guest, &lba) != 2) continue;
+        snprintf(g_disc_lba[g_nlba].guest, sizeof g_disc_lba[0].guest, "%s", guest);
+        g_disc_lba[g_nlba++].lba = lba;
+    }
+    fclose(f);
+}
+
+static int lba_of(const char *guest, uint64_t *lba) {
+    for (int i = 0; i < g_nlba; i++)
+        if (!strcmp(guest, g_disc_lba[i].guest)) { *lba = g_disc_lba[i].lba; return 1; }
+    return 0;
+}
 
 void psp_io_set_root(const char *root) {
     snprintf(g_root, sizeof g_root, "%s", root ? root : ".");
+    g_disc_root[0] = '\0';
+    load_disc_lba(g_root);
+}
+
+/* disc0: (and umd0:) read <disc_root>/disc instead of <root>/disc, and
+ * <disc_root>/disc_lba.txt replaces the root's LBAs: a disc kept once can serve
+ * several editions that hold only their own files. NULL or "" goes back to <root>. */
+void psp_io_set_disc_root(const char *disc_root) {
+    snprintf(g_disc_root, sizeof g_disc_root, "%s", disc_root ? disc_root : "");
+    load_disc_lba(g_disc_root[0] ? g_disc_root : g_root);
 }
 
 void psp_io_reset(void) {
@@ -63,6 +109,7 @@ void psp_io_reset(void) {
         if (g_file[i].used && g_file[i].f) fclose(g_file[i].f);
         g_file[i].used = 0;
         g_file[i].f = NULL;
+        g_file[i].raw = 0;
     }
     memset(g_dir, 0, sizeof g_dir);
     g_bytes_read = 0;
@@ -87,7 +134,7 @@ static void map_path(const char *guest, char *out, size_t cap) {
     else if (!strncmp(p, "host0:", 6)) { p += 6; sub = "host"; }
 
     while (*p == '/' || *p == '\\') p++;
-    snprintf(out, cap, "%s/%s/%s", g_root, sub, p);
+    snprintf(out, cap, "%s/%s/%s", (g_disc_root[0] && !strcmp(sub, "disc")) ? g_disc_root : g_root, sub, p);
 }
 
 static void hle_Open(void) {
@@ -109,6 +156,21 @@ static void hle_Open(void) {
         psp_ret(0x80010002u);  /* ENOENT */
         return;
     }
+
+    /* The raw UMD device: no host file, just a sector cursor. */
+    if (!strncmp(guest, "umd0:", 5) && (guest[5] == '\0' || (guest[5] == '/' && !guest[6]))) {
+        for (int i = 0; i < MAX_FILES; i++) {
+            if (g_file[i].used) continue;
+            g_file[i].used = 1;
+            g_file[i].raw = 1;
+            g_file[i].lba = 0;
+            psp_ret((uint32_t)(i + 3));
+            return;
+        }
+        psp_ret(0x80010018);
+        return;
+    }
+
     map_path(guest, host, sizeof host);
 
     const char *mode = "rb";
@@ -207,6 +269,13 @@ static void hle_Getstat(void) {
     uint64_t size = (uint64_t)st.st_size;
     psp_write32(out + 8, (uint32_t)size);
     psp_write32(out + 12, (uint32_t)(size >> 32));
+    /* st_private[0..1] is the file's start LBA, which a disc check reads (zero
+     * when <root>/disc_lba.txt does not list the file). */
+    uint64_t lba;
+    if (lba_of(guest, &lba)) {
+        psp_write32(out + 64, (uint32_t)lba);
+        psp_write32(out + 68, (uint32_t)(lba >> 32));
+    }
 #ifdef __APPLE__
     stat_date(out + 16, st.st_birthtime);
 #else
@@ -226,10 +295,34 @@ static io_file *fd_arg(void) {
 static void hle_Close(void) {
     io_file *h = fd_arg();
     if (!h) { psp_ret(0x80020323); return; }
-    fclose(h->f);
+    if (h->f) fclose(h->f);
     h->f = NULL;
+    h->raw = 0;
     h->used = 0;
     psp_ret(0);
+}
+
+/* Fill dst from the container with the greatest start LBA at or below the cursor.
+ * Returns the bytes read and advances the cursor by whole sectors. */
+static int raw_read(io_file *h, uint8_t *dst, uint32_t bytes) {
+    int best = -1;
+    for (int i = 0; i < g_nlba; i++)
+        if (h->lba >= g_disc_lba[i].lba && (best < 0 || g_disc_lba[i].lba > g_disc_lba[best].lba)) best = i;
+    if (best < 0) return 0;
+    char host[1024];
+    map_path(g_disc_lba[best].guest, host, sizeof host);
+    FILE *f = fopen(host, "rb");
+    if (!f) return 0;
+    uint64_t off = (h->lba - g_disc_lba[best].lba) * 2048u;
+#ifdef _WIN32
+    int bad = _fseeki64(f, (__int64)off, SEEK_SET);
+#else
+    int bad = fseeko(f, (off_t)off, SEEK_SET);
+#endif
+    size_t got = bad ? 0 : fread(dst, 1, bytes, f);
+    fclose(f);
+    h->lba += (got + 2047) / 2048;
+    return (int)got;
 }
 
 static void hle_Read(void) {
@@ -237,6 +330,17 @@ static void hle_Read(void) {
     uint32_t dst = psp_arg(1), size = psp_arg(2);
     if (!h) { psp_ret(0x80020323); return; }
     if (!size) { psp_ret(0); return; }
+
+    if (h->raw) {
+        uint8_t *tmp = (uint8_t *)malloc(size);
+        if (!tmp) { psp_ret(0x80020190); return; }
+        int got = raw_read(h, tmp, size);
+        if (got) psp_mem_write_block(dst, tmp, (uint32_t)got);
+        free(tmp);
+        g_bytes_read += (uint64_t)got;
+        psp_ret((uint32_t)got);
+        return;
+    }
 
     /* Read through a host buffer and then place it, so a read that straddles
      * the end of a guest region is rejected by the memory layer rather than
@@ -266,7 +370,7 @@ static void hle_Write(void) {
         psp_ret(size);
         return;
     }
-    if (!h) { psp_ret(0x80020323); return; }
+    if (!h || !h->f) { psp_ret(0x80020323); return; }
 
     uint8_t *tmp = (uint8_t *)malloc(size ? size : 1);
     if (!tmp) { psp_ret(0x80020190); return; }
@@ -286,12 +390,50 @@ static void hle_Lseek(void) {
     uint32_t whence = psp_arg(4);
     if (!h) { psp_ret(0x80020323); return; }
 
+    if (h->raw) {
+        /* Raw device positions are in 2048-byte sectors. */
+        if (whence == 0) h->lba = off;
+        else if (whence == 1) h->lba += off;
+        psp_cpu.r[PSP_REG_V0] = (uint32_t)h->lba;
+        psp_cpu.r[PSP_REG_V1] = (uint32_t)(h->lba >> 32);
+        return;
+    }
+
     int w = (whence == 1) ? SEEK_CUR : (whence == 2) ? SEEK_END : SEEK_SET;
     if (fseek(h->f, (long)(int64_t)off, w) != 0) { psp_ret(0xFFFFFFFFu); return; }
 
     long pos = ftell(h->f);
     psp_cpu.r[PSP_REG_V0] = (uint32_t)pos;
     psp_cpu.r[PSP_REG_V1] = 0;
+}
+
+/* sceIoIoctl on the raw UMD device: 0x01F100A6 seeks to the 64-bit LBA in
+ * {u64 lba, u64 pad}; 0x01F30003 reads N sectors (N at indata, default 1) into
+ * outdata and returns how many it read. Anything else, and any other handle,
+ * is accepted and does nothing. */
+static void hle_Ioctl(void) {
+    io_file *h = fd_arg();
+    uint32_t cmd = psp_arg(1), indata = psp_arg(2);
+    uint32_t outdata = psp_arg(4), outlen = psp_arg(5);
+    if (h && h->raw) {
+        if (cmd == 0x01F100A6u && indata) {
+            h->lba = (uint64_t)psp_read32(indata) | ((uint64_t)psp_read32(indata + 4) << 32);
+            psp_ret(0);
+            return;
+        }
+        if (cmd == 0x01F30003u && outdata) {
+            uint32_t bytes = (indata ? psp_read32(indata) : 1u) * 2048u;
+            if (bytes > outlen) bytes = outlen;
+            uint8_t *tmp = (uint8_t *)malloc(bytes ? bytes : 1);
+            if (!tmp) { psp_ret(0x80020190); return; }
+            int got = raw_read(h, tmp, bytes);
+            if (got) psp_mem_write_block(outdata, tmp, (uint32_t)got);
+            free(tmp);
+            psp_ret((uint32_t)((got + 2047) / 2048));
+            return;
+        }
+    }
+    psp_ret(0);
 }
 
 static void hle_Rename(void) {
@@ -385,6 +527,7 @@ void psp_io_register(void) {
     psp_hle_register(0x6A638D83, "IoFileMgrForUser", "sceIoRead",   hle_Read);
     psp_hle_register(0x42EC03AC, "IoFileMgrForUser", "sceIoWrite",  hle_Write);
     psp_hle_register(0x27EB27B8, "IoFileMgrForUser", "sceIoLseek",  hle_Lseek);
+    psp_hle_register(0x63632449, "IoFileMgrForUser", "sceIoIoctl",  hle_Ioctl);
     psp_hle_register(0x779103A0, "IoFileMgrForUser", "sceIoRename", hle_Rename);
     psp_hle_register(0xB29DDF9C, "IoFileMgrForUser", "sceIoDopen",  hle_Dopen);
     psp_hle_register(0xE3EB004C, "IoFileMgrForUser", "sceIoDread",  hle_Dread);
