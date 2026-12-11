@@ -129,6 +129,20 @@ static void test_terminate(int pending) {
 #endif
 }
 
+/* A thread that was created and never started has nothing to wait for: the PSP
+ * returns at once with SCE_KERNEL_ERROR_DORMANT as its exit status. The timeout
+ * only makes the old behaviour (waiting forever) fail fast. */
+static void test_dormant(void) {
+    psp_register(ENTRY, normal_entry);
+    uint32_t id = create();
+    REQUIRE(call("sceKernelWaitThreadEnd", id, OUT, 1000, 0) == 0);
+    REQUIRE(psp_read32(OUT) == SCE_KERNEL_ERROR_DORMANT);
+    REQUIRE(call("sceKernelGetThreadExitStatus", id, OUT, 0, 0) == 0);
+    REQUIRE(psp_read32(OUT) == SCE_KERNEL_ERROR_DORMANT);
+    REQUIRE(stage == 0);
+    REQUIRE(call("sceKernelDeleteThread", id, 0, 0, 0) == 0);
+}
+
 static void test_mask(void) {
     psp_register(ENTRY, handler);
     REQUIRE(call("sceKernelRegisterSubIntrHandler", 1, 2, ENTRY, 0) == 0);
@@ -177,7 +191,8 @@ int main(int argc, char **argv) {
     else if (!strncmp(argv[1], "checkpoint", 10)) {
         checkpoint = (unsigned)atoi(argv[1] + 10);
         test_terminate(0);
-    } else if (!strcmp(argv[1], "mask")) test_mask();
+    } else if (!strcmp(argv[1], "dormant")) test_dormant();
+    else if (!strcmp(argv[1], "mask")) test_mask();
     else if (!strcmp(argv[1], "reset")) test_reset();
     else REQUIRE(0);
     printf("thread lifecycle %s: passed (real_threads=%d)\n",

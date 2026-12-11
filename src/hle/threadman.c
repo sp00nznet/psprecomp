@@ -890,6 +890,7 @@ static void hle_CreateThread(void) {
 
     t->uid = g_next_uid++;
     t->state = TH_DORMANT;
+    t->exit_status = SCE_KERNEL_ERROR_DORMANT;   /* what WaitThreadEnd / GetThreadExitStatus give before it ever runs */
     t->used = 1;
 
 #if PSPRECOMP_REAL_THREADS
@@ -1082,9 +1083,12 @@ static void hle_CancelWakeupThread(void) {
     psp_ret((uint32_t)had);
 }
 
+/* A dormant thread (created and never started, or ended) has nothing to wait for: the PSP returns its exit status at once
+ * (SCE_KERNEL_ERROR_DORMANT for one never started). The game waits on a loadThread it created but did not start, and that
+ * wait used to last forever. */
 static int end_reached(void *p) {
     psp_thread *t = ((struct end_ctx *)p)->t;
-    return t->exited;
+    return t->exited || t->state == TH_DORMANT;
 }
 
 static void wait_thread_end(void) {
