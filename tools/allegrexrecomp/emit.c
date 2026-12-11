@@ -27,6 +27,9 @@ typedef struct {
     uint8_t *is_slot;      /* per word: consumed as a delay slot */
     uint32_t *entries;     /* interior labels that got a dispatch thunk */
     int nentries, centries;
+    /* Transfers that could not be emitted faithfully. Generation fails rather
+     * than writing code that silently does the wrong thing. */
+    int errors;
 } ectx;
 
 static void entry_push(ectx *c, uint32_t a) {
@@ -666,6 +669,13 @@ static void mark_labels(ectx *c, const a_func *fn) {
          * back to it has somewhere to land through dispatch; see jr $ra. */
         if (in.is_call && !in.is_get_pc && owned_by(an, a + 8, owner))
             c->is_label[widx(an, a + 8)] = 1;
+        /* A call that ends the body returns into whatever follows: when that
+         * is the middle of another body, it needs a label for the fall-out
+         * (emit_function) to reach it through its thunk. */
+        else if (in.is_call && !in.is_get_pc && a + 8 == fn->end &&
+                 a + 8 < an->base + an->size && !is_function(an, a + 8) &&
+                 an->owner[widx(an, a + 8)] != A_NO_OWNER)
+            c->is_label[widx(an, a + 8)] = 1;
     }
 
     /* A delay slot can also be somebody's branch target. Arriving through the
@@ -987,7 +997,18 @@ static void emit_function(ectx *c, const a_func *fn) {
              * may write that register -- `jalr $t5` / `addiu $t5,$t5,8` calls
              * the OLD $t5. Capture it first, as a branch captures `_c`. */
             if (in.is_indirect) fprintf(f, "    { uint32_t _t = %s;\n", RN[in.rs]);
-            if (have_slot) { comment(c, &slot); emit_simple(c, &slot, "    "); }
+            if (!have_slot && !taken_slot) {
+                /* The slot belongs to another body and cannot be copied --
+                 * which means it is itself a transfer, something the ISA does
+                 * not allow. There is no faithful way to emit this call, and
+                 * dropping the slot is exactly the defect this guard exists to
+                 * prevent. Say so instead of generating wrong code. */
+                fprintf(stderr,
+                        "error: 0x%08X: `jal` delay slot at 0x%08X belongs to "
+                        "another function and cannot be re-emitted\n", a, a + 4);
+                c->errors++;
+            }
+            if (have_slot || taken_slot) { comment(c, &slot); emit_simple(c, &slot, "    "); }
             /* Set $ra.
              *
              * Recompiled calls are C calls and `jr $ra` is emitted as `return`,
@@ -1016,7 +1037,18 @@ static void emit_function(ectx *c, const a_func *fn) {
             fprintf(f, "    PSP_CALL_END(0x%08Xu);\n", link ? a + 8 : 0u);
             if (in.is_indirect) fprintf(f, "    }\n");
             if (have_slot && c->is_label[widx(an, a + 4)]) emit_slot_alias(c, a, &slot, 1);
-            if (have_slot) a += 4;               /* see the branch case above */
+            /* A call always runs its delay slot, and always runs it BEFORE the
+             * call. When the slot belongs to this body it was emitted inline
+             * above. When it belongs to another body there was no copy to fold
+             * in, so it is emitted above too -- and either way the walk has to
+             * step over it, or the next statement emitted would be the slot
+             * again, after the call.
+             *
+             * Seen on a retail title: the slot of a `jal` set the length
+             * argument of a string comparison and had been promoted to a
+             * function entry by a constant equal to its address. The call ran
+             * with the argument still 0, so every comparison matched. */
+            if (have_slot || taken_slot) a += 4;  /* see the branch case above */
             continue;
         }
 
@@ -1400,6 +1432,12 @@ static void report_unapplied_hints(const ectx *c) {
     }
 }
 
+static int is_extern(const emit_opts *o, uint32_t addr) {
+    for (int k = 0; k < o->nexterns; k++)
+        if (o->externs[k] == addr) return 1;
+    return 0;
+}
+
 int a_emit(const a_analysis *an, const emit_opts *o) {
     outfile of;
     char name[256];
@@ -1418,6 +1456,7 @@ int a_emit(const a_analysis *an, const emit_opts *o) {
     c.is_slot  = (uint8_t *)calloc(an->nwords ? an->nwords : 1, 1);
     c.entries = NULL;
     c.nentries = c.centries = 0;
+    c.errors = 0;
     if (!c.is_label || !c.is_slot) goto fail;
 
 /* Commit the current output file, counting it, and bail out on an I/O error. */
@@ -1467,10 +1506,36 @@ int a_emit(const a_analysis *an, const emit_opts *o) {
             o->module ? o->module : "(unknown)", u + 1, nunits,
             lo, hi > lo ? hi - 1 : lo, an->nfuncs, o->prefix);
 
+        /* The chunking is by index, so a wrapped function leaving a unit does not
+         * move any other function. */
         for (i = lo; i < hi; i++) {
+            if (is_extern(o, an->funcs[i].addr)) continue;
             c.func = &an->funcs[i];
             emit_function(&c, &an->funcs[i]);
         }
+        /* A body that could not be emitted faithfully fails the whole run:
+         * writing the rest of the corpus would only bury the error. */
+        if (c.errors) goto fail;
+        COMMIT();
+    }
+
+    /* Wrapped functions, one file each (a call between two of them must cross a
+     * file too). */
+    for (i = 0; i < an->nfuncs; i++) {
+        if (!is_extern(o, an->funcs[i].addr)) continue;
+        snprintf(name, sizeof name, "%s_ext_%08X.c", o->prefix, an->funcs[i].addr);
+        if (out_open(&of, o->outdir, name) != 0) goto fail;
+        c.out = of.f;
+        fprintf(of.f,
+            "/* Generated by allegrexrecomp -- do not edit.\n"
+            " *\n"
+            " * Module: %s   --   psp_func_%08X, alone in its file so a host --wrap reaches every call to it.\n"
+            " */\n"
+            "#include \"%s_funcs.h\"\n",
+            o->module ? o->module : "(unknown)", an->funcs[i].addr, o->prefix);
+        c.func = &an->funcs[i];
+        emit_function(&c, &an->funcs[i]);
+        if (c.errors) goto fail;
         COMMIT();
     }
 
@@ -1556,6 +1621,7 @@ int a_emit_one(const a_analysis *an, uint32_t addr, FILE *out) {
     c.is_slot  = (uint8_t *)calloc(an->nwords ? an->nwords : 1, 1);
     c.entries = NULL;
     c.nentries = c.centries = 0;
+    c.errors = 0;
     if (!c.is_label || !c.is_slot) {
         free(c.is_label); free(c.is_slot);
         return -1;

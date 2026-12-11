@@ -40,6 +40,13 @@ typedef struct {
      * routine's computed targets become reachable without the analysis having
      * to guess them (hints.h). */
     const a_hints *hints;
+
+    /* Functions the host replaces at link time (`-Wl,--wrap=psp_func_<addr>`).
+     * The linker redirects only references that are undefined in the object, so
+     * each of these is emitted alone in <prefix>_ext_<ADDR>.c: every call to it,
+     * even from the function's own unit, then goes through the wrap. */
+    const uint32_t *externs;
+    int             nexterns;
 } emit_opts;
 
 /* Emit the whole module: <prefix>_funcs.h, <prefix>_imports.c,
