@@ -154,6 +154,20 @@ void a_analysis_free(a_analysis *an);
 /* Is `addr` inside the discovered code extent? */
 int a_in_range(const a_analysis *an, uint32_t addr);
 
+/* Is `addr` the delay slot of the instruction before it?
+ *
+ * A delay slot is never a function entry: the hardware runs it as part of the
+ * transfer before it, and nothing can call it. The heuristics that promote
+ * addresses to entries -- immediate-constructed pointers, data pointers -- have
+ * no way to know that, and promoting a slot splits a transfer from its own
+ * delay slot. The emitter then has a `jal` whose slot belongs to another body,
+ * and the slot ends up running after the call instead of before it.
+ *
+ * Seen on a retail title: a `lui+addiu` constant equal to the delay slot of a
+ * `jal` promoted the slot, which dropped the `ori` that set the length argument
+ * of a string comparison before the call, so every comparison matched. */
+int a_is_delay_slot(const a_analysis *an, uint32_t addr);
+
 #ifdef __cplusplus
 }
 #endif
