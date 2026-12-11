@@ -793,9 +793,12 @@ static void *guest_thread_main(void *arg) {
     psp_cpu.r[PSP_REG_GP] = t->gp;          /* as the kernel does: globals are $gp-relative */
     psp_cpu.r[PSP_REG_A0] = t->arglen;
     psp_cpu.r[PSP_REG_A1] = t->argp;
-    /* Stack pointer starts at the top of the allocation, 16-byte aligned, with
-     * a little headroom so a callee storing below $sp cannot run off the end. */
-    psp_cpu.r[PSP_REG_SP] = (t->stack_base + t->stack_size - 64) & ~15u;
+    /* Stack pointer starts below the copied StartThread args (if any), 16-byte aligned,
+     * with headroom so a callee storing below $sp cannot run off the end. */
+    uint32_t sp_top = (t->stack_base + t->stack_size - 64) & ~15u;
+    if (t->arglen && t->argp >= t->stack_base && t->argp < t->stack_base + t->stack_size)
+        sp_top = (t->argp - 16u) & ~15u;
+    psp_cpu.r[PSP_REG_SP] = sp_top;
     psp_cpu.r[PSP_REG_RA] = 0;
 
     t->state = TH_RUNNING;
@@ -952,6 +955,14 @@ static void hle_StartThread(void) {
 
     t->arglen = psp_arg(1);
     t->argp   = psp_arg(2);
+    /* Like the real PSP kernel, copy StartThread's argument block onto the new
+     * thread's stack before returning, so stack-allocated caller args stay valid. */
+    if (t->arglen > 0 && t->argp && t->stack_base && t->arglen + 128u < t->stack_size) {
+        uint32_t aligned = (t->arglen + 15u) & ~15u;
+        uint32_t dst = (t->stack_base + t->stack_size - 64u - aligned) & ~15u;
+        const void *src_p = psp_mem_ptr(t->argp, t->arglen);
+        if (src_p && psp_mem_write_block(dst, src_p, t->arglen) == 0) t->argp = dst;
+    }
     t->state  = TH_READY;
     /* Set before the host thread exists, so a park that happens between here and
      * the new thread's first acquisition hands the CPU over instead of racing
