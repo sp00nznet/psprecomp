@@ -59,6 +59,14 @@ static void worker_entry(void) {
     psp_cpu.r[PSP_REG_V0] = 0x55;
 }
 #endif
+static uint32_t arg_len, arg_ptr, arg_sp, arg_seen;
+static void args_entry(void) {
+    arg_len = psp_cpu.r[PSP_REG_A0];
+    arg_ptr = psp_cpu.r[PSP_REG_A1];
+    arg_sp  = psp_cpu.r[PSP_REG_SP];
+    arg_seen = psp_read32(arg_ptr);
+    psp_cpu.r[PSP_REG_V0] = 0;
+}
 static void handler(void) { deliveries++; }
 
 /* WaitThreadEnd delivers ticks before testing readiness. Creating from that
@@ -129,6 +137,39 @@ static void test_terminate(int pending) {
 #endif
 }
 
+/* A thread that was created and never started has nothing to wait for: the PSP
+ * returns at once with SCE_KERNEL_ERROR_DORMANT as its exit status. The timeout
+ * only makes the old behaviour (waiting forever) fail fast. */
+static void test_dormant(void) {
+    psp_register(ENTRY, normal_entry);
+    uint32_t id = create();
+    REQUIRE(call("sceKernelWaitThreadEnd", id, OUT, 1000, 0) == 0);
+    REQUIRE(psp_read32(OUT) == SCE_KERNEL_ERROR_DORMANT);
+    REQUIRE(call("sceKernelGetThreadExitStatus", id, OUT, 0, 0) == 0);
+    REQUIRE(psp_read32(OUT) == SCE_KERNEL_ERROR_DORMANT);
+    REQUIRE(stage == 0);
+    REQUIRE(call("sceKernelDeleteThread", id, 0, 0, 0) == 0);
+}
+
+/* StartThread copies the argument block onto the new thread's stack, so a
+ * caller that passes a stack buffer may reuse it as soon as StartThread returns. */
+#define ARGS 0x08808000u
+static void test_args(void) {
+    psp_register(ENTRY, args_entry);
+    uint32_t id = create();
+    psp_write32(ARGS, 0xA5A5F00Du);
+    REQUIRE(call("sceKernelStartThread", id, 4, ARGS, 0) == 0);
+    psp_write32(ARGS, 0xDEADBEEFu);   /* the caller reuses its buffer */
+    REQUIRE(call("sceKernelWaitThreadEnd", id, OUT, 0, 0) == 0);
+    REQUIRE(arg_len == 4);
+    REQUIRE(arg_seen == 0xA5A5F00Du);
+#if PSPRECOMP_REAL_THREADS
+    REQUIRE(arg_ptr != ARGS && (arg_ptr & 15) == 0);
+    REQUIRE(arg_sp < arg_ptr);
+#endif
+    REQUIRE(call("sceKernelDeleteThread", id, 0, 0, 0) == 0);
+}
+
 static void test_mask(void) {
     psp_register(ENTRY, handler);
     REQUIRE(call("sceKernelRegisterSubIntrHandler", 1, 2, ENTRY, 0) == 0);
@@ -177,7 +218,9 @@ int main(int argc, char **argv) {
     else if (!strncmp(argv[1], "checkpoint", 10)) {
         checkpoint = (unsigned)atoi(argv[1] + 10);
         test_terminate(0);
-    } else if (!strcmp(argv[1], "mask")) test_mask();
+    } else if (!strcmp(argv[1], "dormant")) test_dormant();
+    else if (!strcmp(argv[1], "args")) test_args();
+    else if (!strcmp(argv[1], "mask")) test_mask();
     else if (!strcmp(argv[1], "reset")) test_reset();
     else REQUIRE(0);
     printf("thread lifecycle %s: passed (real_threads=%d)\n",

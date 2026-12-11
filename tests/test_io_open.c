@@ -52,6 +52,15 @@ int main(void) {
     fd = open_guest(PATH);
     CHECK((int32_t)fd >= 3, "valid paths still open after failures");
     close_guest(fd);
+    /* The Memory Stick is case-insensitive and takes backslashes (fixture: ms/PSP/SAVEDATA/Save.bin). */
+    const char *ms[] = { "ms0:/PSP/SAVEDATA/Save.bin", "ms0:/psp/savedata/SAVE.BIN",
+                         "MS0:\\psp\\SaveData\\save.bin", "ms0:psp/savedata/save.BIN" };
+    for (unsigned i = 0; i < sizeof ms / sizeof *ms; i++) {
+        CHECK(psp_mem_write_block(PATH, ms[i], strlen(ms[i]) + 1) == 0, "prepare ms0 path");
+        fd = open_guest(PATH);
+        CHECK((int32_t)fd >= 3, ms[i]);
+        close_guest(fd);
+    }
     psp_io_reset();
     psp_mem_free();
     printf("io_open: %d failures\n", failures);

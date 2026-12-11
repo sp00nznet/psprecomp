@@ -73,21 +73,77 @@ void psp_io_init(void) { g_root[0] = '\0'; psp_io_reset(); }
 
 uint64_t psp_io_bytes_read(void) { return g_bytes_read; }
 
+static int lower(int c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; }
+
+/* ASCII case-insensitive prefix test: device names are not case-sensitive on the PSP. */
+static int has_prefix(const char *s, const char *prefix) {
+    for (; *prefix; s++, prefix++)
+        if (lower((unsigned char)*s) != *prefix) return 0;
+    return 1;
+}
+
+#ifndef _WIN32
+/* The Memory Stick is FAT (case-insensitive); a POSIX host is not. Resolve each
+ * component of `rel` under `base` by exact match first, then by ASCII case-insensitive
+ * match. A component that does not exist yet (create, mkdir) is kept as given. */
+static void resolve_ci(const char *base, const char *rel, char *out, size_t cap) {
+    snprintf(out, cap, "%s/%s", base, rel);
+    struct stat st;
+    if (!*rel || stat(out, &st) == 0) return;
+    char cur[1024];
+    snprintf(cur, sizeof cur, "%s", base);
+    while (*rel) {
+        while (*rel == '/') rel++;
+        if (!*rel) break;
+        size_t len = strcspn(rel, "/");
+        char seg[256], cand[1024];
+        snprintf(seg, sizeof seg, "%.*s", (int)len, rel);
+        snprintf(cand, sizeof cand, "%s/%s", cur, seg);
+        if (stat(cand, &st) != 0) {
+            DIR *d = opendir(cur);
+            struct dirent *de;
+            while (d && (de = readdir(d)) != NULL) {
+                size_t i = 0;
+                while (seg[i] && lower((unsigned char)seg[i]) == lower((unsigned char)de->d_name[i])) i++;
+                if (!seg[i] && !de->d_name[i]) { snprintf(cand, sizeof cand, "%s/%s", cur, de->d_name); break; }
+            }
+            if (d) closedir(d);
+        }
+        snprintf(cur, sizeof cur, "%s", cand);
+        rel += len;
+    }
+    snprintf(out, cap, "%s", cur);
+}
+#endif
+
 /* Rewrite a PSP path into a host path. The device prefix becomes a
  * subdirectory so a disc image and a memory-stick image can coexist under one
- * root without colliding. */
+ * root without colliding. Backslashes are separators, device names ignore case,
+ * and under ms0: so do file names on POSIX hosts. */
 static void map_path(const char *guest, char *out, size_t cap) {
     const char *p = guest;
     const char *sub = "disc";
 
-    if      (!strncmp(p, "disc0:", 6)) { p += 6; sub = "disc"; }
-    else if (!strncmp(p, "umd0:",  5)) { p += 5; sub = "disc"; }
-    else if (!strncmp(p, "ms0:",   4)) { p += 4; sub = "ms";   }
-    else if (!strncmp(p, "flash0:",7)) { p += 7; sub = "flash";}
-    else if (!strncmp(p, "host0:", 6)) { p += 6; sub = "host"; }
+    if      (has_prefix(p, "disc0:")) { p += 6; sub = "disc"; }
+    else if (has_prefix(p, "umd0:"))  { p += 5; sub = "disc"; }
+    else if (has_prefix(p, "ms0:"))   { p += 4; sub = "ms";   }
+    else if (has_prefix(p, "flash0:")){ p += 7; sub = "flash";}
+    else if (has_prefix(p, "host0:")) { p += 6; sub = "host"; }
 
     while (*p == '/' || *p == '\\') p++;
-    snprintf(out, cap, "%s/%s/%s", g_root, sub, p);
+    char rel[1024];
+    size_t n = 0;
+    for (; *p && n + 1 < sizeof rel; p++) rel[n++] = *p == '\\' ? '/' : *p;
+    rel[n] = '\0';
+#ifndef _WIN32
+    if (!strcmp(sub, "ms")) {
+        char base[1024];
+        snprintf(base, sizeof base, "%s/ms", g_root);
+        resolve_ci(base, rel, out, cap);
+        return;
+    }
+#endif
+    snprintf(out, cap, "%s/%s/%s", g_root, sub, rel);
 }
 
 static void hle_Open(void) {
