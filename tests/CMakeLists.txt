@@ -32,6 +32,35 @@ add_executable(test_emit test_emit.c)
 target_link_libraries(test_emit PRIVATE allegrex_core)
 add_test(NAME emit COMMAND test_emit)
 
+# The C that `emit --trampoline` writes for test_emit's fixtures, compiled by
+# the build's own compiler and flags: a header or body that does not compile
+# fails the build, which string checks alone would not catch.
+set(EMITTED_TRAMPOLINE_DIR "${CMAKE_CURRENT_BINARY_DIR}/emitted-trampoline")
+set(EMITTED_TRAMPOLINE_SOURCES "")
+foreach(case tt_gap tt_jump tt_likely tt_jr tt_bal)
+    foreach(unit funcs_000 imports register)
+        list(APPEND EMITTED_TRAMPOLINE_SOURCES "${EMITTED_TRAMPOLINE_DIR}/${case}_${unit}.c")
+    endforeach()
+endforeach()
+add_custom_command(
+    OUTPUT "${EMITTED_TRAMPOLINE_DIR}/stamp"
+    BYPRODUCTS ${EMITTED_TRAMPOLINE_SOURCES}
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${EMITTED_TRAMPOLINE_DIR}"
+    COMMAND test_emit --emit-trampoline-fixtures "${EMITTED_TRAMPOLINE_DIR}"
+    COMMAND ${CMAKE_COMMAND} -E touch "${EMITTED_TRAMPOLINE_DIR}/stamp"
+    DEPENDS test_emit
+    COMMENT "Emitting the trampoline fixtures")
+add_custom_target(emitted_trampoline_fixtures DEPENDS "${EMITTED_TRAMPOLINE_DIR}/stamp")
+add_library(emitted_trampoline OBJECT ${EMITTED_TRAMPOLINE_SOURCES})
+add_dependencies(emitted_trampoline emitted_trampoline_fixtures)
+target_link_libraries(emitted_trampoline PRIVATE psprecomp)
+# Every address gets a label whether or not a branch uses it.
+if(MSVC)
+    target_compile_options(emitted_trampoline PRIVATE /wd4102)
+else()
+    target_compile_options(emitted_trampoline PRIVATE -Wno-unused-label)
+endif()
+
 add_executable(test_hle test_hle.c)
 target_link_libraries(test_hle PRIVATE psprecomp allegrex_core)
 add_test(NAME hle COMMAND test_hle)

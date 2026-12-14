@@ -40,6 +40,12 @@ typedef struct {
      * routine's computed targets become reachable without the analysis having
      * to guess them (hints.h). */
     const a_hints *hints;
+
+    /* Emit body-ending transfers as PSP_TAIL(...), which hands the target to
+     * the psp_run() of the enclosing call, so cross-function tail-call chains
+     * stay flat on the host stack. Every unit linked into one program must be
+     * emitted with the same setting (<psprecomp/dispatch.h>). */
+    int                     trampoline;
 } emit_opts;
 
 /* Emit the whole module: <prefix>_funcs.h, <prefix>_imports.c,

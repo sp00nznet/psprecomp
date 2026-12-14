@@ -245,7 +245,7 @@ allegrexrecomp extract <file.iso> <match> <dir>  pull files out of a disc image
 allegrexrecomp dis     <file> [addr] [count]     disassemble Allegrex code
 allegrexrecomp cover   <file>                    decode-coverage report
 allegrexrecomp funcs   <file> [--list] [--base <addr>]   function discovery report
-allegrexrecomp emit    <file> <outdir> [prefix] [--base <addr>] [--hints <path>]
+allegrexrecomp emit    <file> <outdir> [prefix] [--base <addr>] [--hints <path>] [--trampoline]
                                                  generate C
 allegrexrecomp dump    <file> <addr>             print one function's C
 allegrexrecomp relocate <file> <base> <out>      write a PRX relocated to <base>
@@ -258,6 +258,13 @@ unit. A file whose contents did not change is left untouched, so a re-emit after
 an emitter tweak rebuilds only what actually moved. `dump` runs the same emitter
 over a single function and prints it; an address from a trace that lands inside
 a function resolves to the routine that owns it.
+
+`emit --trampoline` makes a transfer that ends a body (a fall-out, a `j` to
+another function, an indirect `jr`) hand its target back to a loop instead of
+calling it. Guest loops that run through several functions then stay one host
+frame deep even where the C compiler keeps a frame per tail call (unoptimized
+builds, for one). Emit the whole program with the same setting: units emitted
+with and without it must not be linked together (`include/psprecomp/dispatch.h`).
 
 `info` accepts anything in the stack — a disc image, a PBP, a `~PSP` or `~SCE`
 module, a plain ELF/PRX — and recurses one level, so pointing it at a
