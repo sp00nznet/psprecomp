@@ -20,6 +20,7 @@
 #include <string.h>
 
 static int failures;
+static const char *synth_outdir = ".";   /* where the synthetic cases are emitted */
 
 #define CHECK(cond, ...)                                       \
     do {                                                       \
@@ -195,8 +196,8 @@ static char *emit_case(const a_analysis *an, const char *prefix) {
 }
 
 static char *emit_case_header(const char *prefix) {
-    char path[128];
-    snprintf(path, sizeof path, "./%s_funcs.h", prefix);
+    char path[1024];
+    snprintf(path, sizeof path, "%s/%s_funcs.h", synth_outdir, prefix);
     return slurp(path, NULL);
 }
 
@@ -638,7 +639,7 @@ static char *emit_synthetic(const char *prefix, const uint32_t *words, size_t nw
 
     emit_opts o;
     memset(&o, 0, sizeof o);
-    o.outdir = ".";
+    o.outdir = synth_outdir;
     o.prefix = prefix;
     o.module = "synthetic";
     o.imports = NULL;
@@ -653,8 +654,8 @@ static char *emit_synthetic(const char *prefix, const uint32_t *words, size_t nw
         return NULL;
     }
 
-    char path[128];
-    snprintf(path, sizeof path, "./%s_funcs_000.c", prefix);
+    char path[1024];
+    snprintf(path, sizeof path, "%s/%s_funcs_000.c", synth_outdir, prefix);
     char *src = slurp(path, NULL);
     CHECK(src != NULL, "%s: generated unit 000 is readable", prefix);
     return src;
@@ -1064,9 +1065,10 @@ static void check_loop_hook(void) {
 /* ---- --trampoline ---------------------------------------------------------
  *
  * With the option, a transfer that ends a body hands its target to psp_run()
- * through psp_next instead of calling it, and a call goes through psp_run().
- * The same fixtures as above; without the option they must come out as before
- * (the checks above run with it off). */
+ * through psp_next instead of calling it, and a call goes through
+ * psp_call_guest_fn, which runs the callee through psp_run(). The same
+ * fixtures as above; without the option they must come out as before (the
+ * checks above run with it off). */
 static void check_trampoline(void) {
     synth_trampoline = 1;
     {
@@ -1082,6 +1084,8 @@ static void check_trampoline(void) {
         if (h) {
             expect_contains(h, "#define PSP_TAIL(fn) { psp_next = (fn); return; }",
                             "the header defines PSP_TAIL");
+            expect_absent(h, "psp_next;", "psp_next is declared by dispatch.h, not again");
+            expect_absent(h, "PSP_THREAD_LOCAL", "PSP_THREAD_LOCAL is dispatch.h's");
             free(h);
         }
     }
@@ -1128,7 +1132,17 @@ static void check_trampoline(void) {
     synth_trampoline = 0;
 }
 
-int main(void) {
+/* `test_emit --emit-trampoline-fixtures <dir>` runs only the trampoline checks,
+ * writing their generated C into <dir>. The build compiles those files
+ * (tests/CMakeLists.txt), so the emitted C is checked by a real compiler, not
+ * just as strings. */
+int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "--emit-trampoline-fixtures")) {
+        synth_outdir = argv[2];
+        check_trampoline();
+        return failures ? 1 : 0;
+    }
+
     uint8_t code[sizeof CODE];
     for (size_t i = 0; i < sizeof CODE / sizeof CODE[0]; i++) {
         code[i * 4 + 0] = (uint8_t)(CODE[i]);

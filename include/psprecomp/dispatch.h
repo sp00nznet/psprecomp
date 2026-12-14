@@ -75,7 +75,14 @@ int psp_ra_is_jump(uint32_t ra);
  * HLE call, never between storing psp_next and returning to psp_run().
  *
  * Code emitted without the option never sets psp_next, so for it psp_run(fn)
- * is just fn(). */
+ * is just fn().
+ *
+ * Emit every unit linked into one program with the same setting, and re-emit
+ * all of them when it changes. Mixed, a body emitted without the option makes
+ * its transfers as direct calls, and a trampoline body reached that way leaves
+ * its target in psp_next and returns into that caller instead of a psp_run().
+ * The caller carries on, and the next psp_run() to look then runs that stale
+ * target out of order. */
 #ifndef PSP_THREAD_LOCAL
 #  if defined(__cplusplus)
 #    define PSP_THREAD_LOCAL thread_local

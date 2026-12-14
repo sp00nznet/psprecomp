@@ -41,8 +41,10 @@ typedef struct {
      * to guess them (hints.h). */
     const a_hints *hints;
 
-    /* Emit body-ending transfers as PSP_TAIL(...) and calls through psp_run(...)
-     * so cross-function tail-call chains stay flat on the host stack. */
+    /* Emit body-ending transfers as PSP_TAIL(...), which hands the target to
+     * the psp_run() of the enclosing call, so cross-function tail-call chains
+     * stay flat on the host stack. Every unit linked into one program must be
+     * emitted with the same setting (<psprecomp/dispatch.h>). */
     int                     trampoline;
 } emit_opts;
 
