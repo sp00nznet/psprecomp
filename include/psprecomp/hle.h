@@ -137,6 +137,13 @@ void psp_sysmem_reset(void);
 
 void psp_display_init(void);
 void psp_display_register(void);
+
+/* sceMpeg / scePsmfPlayer: a simulated video player. Enough of the interface for
+ * a title that plays its intro movie: the guest creates a player, sets a PSMF
+ * file, starts it, and polls status and frames. The frames are black and the
+ * audio is silence -- no decoding, and no claim that this looks like the movie. */
+void psp_psmf_init(void);
+void psp_psmf_register(void);
 void psp_display_reset(void);
 int      psp_display_capture(const char *path);
 /* The front buffer as 480x272 pixels of 0xAABBGGRR; -1 before the game has

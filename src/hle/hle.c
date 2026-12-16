@@ -229,6 +229,7 @@ void psp_hle_init(void) {
     psp_intrman_register();
     psp_display_init();
     psp_display_register();
+    psp_psmf_register();
     psp_ge_init();
     psp_ge_register();
     psp_sas_init();
