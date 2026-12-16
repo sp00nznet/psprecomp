@@ -214,6 +214,28 @@ static void hle_ReadBufferPositive(void) {
     psp_ret(count);
 }
 
+/* sceCtrlPeekBufferPositive: the same report as ReadBufferPositive without
+ * consuming it (the timestamp does not advance). A title that polls the pad
+ * with Peek -- Locoroco (UCES00304) reads it only through this NID -- saw 0
+ * before this: the import was not registered and psp_hle_call returned 0. */
+static void hle_PeekBufferPositive(void) {
+    uint32_t buf = psp_arg(0), count = psp_arg(1);
+    if (!count) count = 1;
+    ctrl_lock();
+    uint32_t frame = g_ctrl_frame, buttons = g_buttons;
+    uint8_t ax = g_analog_x, ay = g_analog_y;
+    ctrl_unlock();
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t at = buf + i * 16;
+        psp_write32(at, frame + i);
+        psp_write32(at + 4, buttons);
+        psp_write8(at + 8, ax);
+        psp_write8(at + 9, ay);
+        for (int k = 10; k < 16; k++) psp_write8(at + (uint32_t)k, 0);
+    }
+    psp_ret(count);
+}
+
 /* ---- sceAudio ------------------------------------------------------------ */
 
 #define AUDIO_CHANNELS 8
@@ -371,6 +393,7 @@ void psp_misc_register(void) {
     psp_hle_register(0x1F4011E6, "sceCtrl", "sceCtrlSetSamplingMode",     hle_CtrlSet);
     psp_hle_register(0x6A2774F3, "sceCtrl", "sceCtrlSetSamplingCycle",    hle_CtrlSet);
     psp_hle_register(0x1F803938, "sceCtrl", "sceCtrlReadBufferPositive",  hle_ReadBufferPositive);
+    psp_hle_register(0x3A622550, "sceCtrl", "sceCtrlPeekBufferPositive",  hle_PeekBufferPositive);
     psp_hle_register(0x0B588501, "sceCtrl", "sceCtrlReadLatch",           hle_ReadLatch);
     psp_hle_register(0xB1D0E5CD, "sceCtrl", "sceCtrlPeekLatch",           hle_PeekLatch);
 
