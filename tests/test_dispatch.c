@@ -95,6 +95,20 @@ static void test_full_table(void) {
     CHECK_EQ(hits3, 0, "a rejected site is not silently observed");
 }
 
+/* A host that combines its own sites with a probe arms more than a handful:
+ * with the table capped at eight the ninth add returned -1 and the probe site
+ * was never observed. */
+static void test_wide_selection(void) {
+    psp_trace_watch_clear();
+    reset_hits();
+    psp_trace_watch(0x00100000u, cb1);
+    for (unsigned i = 1; i < 16; i++)
+        CHECK_EQ(psp_trace_watch_add(0x00200000u + i * 4u, cb2), (int)i, "slot above eight");
+    CHECK_EQ(psp_trace_watch_count(), 16, "sixteen sites armed");
+    psp_trace_enter(0x00200000u + 15 * 4u);
+    CHECK_EQ(hits2, 1, "sixteenth site fires");
+}
+
 /* A NULL callback is not a watch: it must not occupy a slot. */
 static void test_null_callback(void) {
     psp_trace_watch_clear();
@@ -223,6 +237,7 @@ int main(void) {
     test_single_site();
     test_add_sites();
     test_full_table();
+    test_wide_selection();
     test_null_callback();
     test_replace();
     test_clear();
