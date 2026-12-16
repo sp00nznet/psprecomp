@@ -86,13 +86,15 @@ uint32_t psp_trace_last(void);
  * everything in between goes unseen -- and an unobserved address reports "not
  * reached" for something it simply was not watching. `_add` keeps the one-site
  * call working exactly as before and lets a host register up to
- * PSP_TRACE_WATCH_SLOTS independent sites instead.
+ * PSP_TRACE_WATCH_SLOTS independent sites instead. A host that merges its own
+ * sites with a probe can arm ten or more, so the cap has room above the
+ * handful a single experiment names.
  *
  * `psp_trace_watch` replaces the whole set with this one site, so a host that
  * calls it after `_add` keeps only the site it just named. `_add` appends and
  * never drops an existing site; it returns the slot, or -1 when the table is
  * full, so a silently unobserved address cannot happen. */
-#define PSP_TRACE_WATCH_SLOTS 8
+#define PSP_TRACE_WATCH_SLOTS 32
 void psp_trace_watch(uint32_t addr, void (*fn)(uint32_t));
 int  psp_trace_watch_add(uint32_t addr, void (*fn)(uint32_t));
 int  psp_trace_watch_count(void);
