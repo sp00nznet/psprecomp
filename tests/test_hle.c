@@ -622,7 +622,8 @@ static void test_display(void) {
     uint64_t v0 = psp_display_vblanks();
     call(psp_nid("sceDisplayWaitVblank"), 0, 0, 0, 0);
     call(psp_nid("sceDisplayWaitVblankStartCB"), 0, 0, 0, 0);
-    CHECK(psp_display_vblanks() == v0 + 2,
+    call(psp_nid("sceDisplayWaitVblankStart"), 0, 0, 0, 0);
+    CHECK(psp_display_vblanks() == v0 + 3,
           "vblank waits advance the frame counter (the bring-up heartbeat)");
 }
 
