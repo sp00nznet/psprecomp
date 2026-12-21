@@ -120,4 +120,9 @@ void psp_display_register(void) {
     psp_hle_register(0x289D82FE, "sceDisplay", "sceDisplaySetFrameBuf",       hle_SetFrameBuf);
     psp_hle_register(0x36CDFADE, "sceDisplay", "sceDisplayWaitVblank",        hle_WaitVblank);
     psp_hle_register(0x46F186C3, "sceDisplay", "sceDisplayWaitVblankStartCB", hle_WaitVblank);
+    /* The PSMF video thread (ptnPsmfVideoTh, loop 0x14EDB0) calls the non-CB
+     * form every iteration. Unregistered it returned at once and the thread
+     * spun: 370 scePsmfPlayerStop back to back while the vblank counter stood
+     * still. It waits like the CB form. */
+    psp_hle_register(0x984C27E7, "sceDisplay", "sceDisplayWaitVblankStart",   hle_WaitVblank);
 }
